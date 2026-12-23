@@ -1,0 +1,32 @@
+# FlingerinoTracker
+
+Aplicativo desktop em Python/PyQt5 para contabilizar horas de jogos e executáveis no Windows, com histórico de sessões, calendário visual e Discord Rich Presence integrado.
+
+## Funcionalidades
+
+- **Rastreamento em tempo real (1s)** com escrita em disco em buffer (15s) para reduzir desgaste do SSD.
+- **Proteção contra perda de dados** (escrita atômica com `fsync`, `.bak` automático e backups diários rotativos em `data/backups/`).
+- **Adicionar, remover e vincular `.exe`** diretamente pela interface.
+- **Segundo plano na bandeja do Windows** (perto do relógio) e opção **Iniciar com o Windows**.
+- **Instância única** (impede duas cópias contando horas em dobro).
+- **Calendário de atividade** com mapa de cores por horas jogadas no dia e linha do tempo de 24h.
+- **Histórico de sessões por jogo** (clique em um jogo para ver suas sessões e pule direto para o dia no Calendário).
+- **Recuperar do Log** (lê `tracker_debug.log` em streaming para restaurar jogos e sessões).
+- **Discord Rich Presence** pronto para uso (checkbox para ligar/desligar no rodapé e na bandeja).
+- **Verificação automática de atualizações** no GitHub Releases (opcional e silenciosa se estiver offline).
+
+## Como rodar pelo código-fonte
+
+```powershell
+pip install -r requirements.txt
+python src/main.py
+```
+
+## Como gerar o `.exe`
+
+```powershell
+pip install -r requirements.txt pyinstaller
+pyinstaller --noconfirm --clean GameTimeTracker.spec
+```
+
+O executável será gerado em `dist/FlingerinoTracker.exe`.

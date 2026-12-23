@@ -1,0 +1,30 @@
+# Build artifacts
+build/
+dist/
+*.egg-info/
+
+# User runtime data & logs (never commit personal data)
+cache/
+data/
+src/data/apps.json
+src/data/sessions.json
+src/data/settings.json
+src/data/backups/
+*.log
+*.bak
+*.tmp
+*.corrupt
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.python-version
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
