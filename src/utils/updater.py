@@ -7,7 +7,7 @@ APP_VERSION = "1.0.0"
 
 # Configure with "owner/repo" once the GitHub repository is created.
 # Example: GITHUB_REPO = "gabriel/FlingerinoTracker"
-GITHUB_REPO = ""
+GITHUB_REPO = "gabriel10419/FlingerinoTracker"
 
 
 def _parse_version(tag):
