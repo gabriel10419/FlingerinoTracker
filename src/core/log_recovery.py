@@ -4,7 +4,53 @@ import time
 from datetime import datetime
 from src.data.storage import CACHE_DIR, LOG_FILE
 
+# Up to 1.0.0 the log had one line per second of play. Later versions write
+# checkpoints with the accumulated seconds of the session.
 _TRACKING_PATTERN = re.compile(r'Tracking: (.+?) is active\.')
+_SESSION_PATTERN = re.compile(
+    r'Session: start=(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) '
+    r'end=(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) seconds=(\d+) app=(.+)$'
+)
+
+
+class ScanCancelled(Exception):
+    """Raised when the caller asks to stop reading the log."""
+
+
+def format_session_log(name, path, start_dt, end_dt, seconds):
+    return (
+        f"Session: start={start_dt:%Y-%m-%d %H:%M:%S} end={end_dt:%Y-%m-%d %H:%M:%S} "
+        f"seconds={int(seconds)} app={name} | {path}"
+    )
+
+
+def _iter_lines(f, should_stop):
+    for number, line in enumerate(f):
+        if should_stop is not None and number % 5000 == 0 and should_stop():
+            raise ScanCancelled()
+        yield line
+
+
+def _parse_session_line(line):
+    match = _SESSION_PATTERN.search(line.rstrip())
+    if not match:
+        return None
+    start, end, seconds, payload = match.groups()
+    name, path = _parse_tracking_payload(payload)
+    if not name:
+        return None
+    return {
+        "app_id": "", "name": name, "path": path,
+        "start": start, "end": end, "duration_seconds": int(seconds),
+    }
+
+
+def _keep_longest(checkpoints, session):
+    """Later checkpoints of one session replace the earlier ones."""
+    key = (session["name"], session["start"])
+    known = checkpoints.get(key)
+    if known is None or session["duration_seconds"] > known["duration_seconds"]:
+        checkpoints[key] = session
 
 
 def _parse_tracking_payload(raw_payload):
@@ -31,6 +77,7 @@ def _build_icon_index(cache_dir=CACHE_DIR):
             stem = fname[:-4]  # strip .png
             if stem.lower().endswith('.exe'):
                 stem = stem[:-4]  # strip .exe
+            stem = re.sub(r'\.exe-[0-9a-f]{10}$', '', stem, flags=re.IGNORECASE)
             index[_normalize(stem)] = os.path.join(cache_dir, fname)
     except OSError:
         pass
@@ -49,11 +96,10 @@ def find_cached_icon(app_name, icon_index=None):
     return ""
 
 
-def scan_log_file(log_path=LOG_FILE):
+def scan_log_file(log_path=LOG_FILE, should_stop=None):
     """
     Stream-parse tracker_debug.log line by line (safe for 800k+ lines).
-    Supports both legacy 'Tracking: <name> is active.' and
-    new 'Tracking: <name> | <path> is active.' entries.
+    Supports the per-second 'Tracking: ...' entries and 'Session: ...' checkpoints.
     """
     t0 = time.perf_counter()
     if not os.path.exists(log_path):
@@ -69,12 +115,18 @@ def scan_log_file(log_path=LOG_FILE):
     first_seen = {}
     last_seen = {}
     paths = {}
+    checkpoints = {}
     total_lines = 0
 
     pattern = _TRACKING_PATTERN
     with open(log_path, 'r', encoding='utf-8', errors='replace') as f:
-        for line in f:
+        for line in _iter_lines(f, should_stop):
             total_lines += 1
+            if 'Session: ' in line:
+                session = _parse_session_line(line)
+                if session:
+                    _keep_longest(checkpoints, session)
+                    continue
             if 'is active.' not in line:
                 continue
             match = pattern.search(line)
@@ -90,6 +142,14 @@ def scan_log_file(log_path=LOG_FILE):
             if name not in first_seen:
                 first_seen[name] = ts
             last_seen[name] = ts
+
+    for s in checkpoints.values():
+        name = s["name"]
+        counts[name] = counts.get(name, 0) + s["duration_seconds"]
+        if s["path"]:
+            paths[name] = s["path"]
+        first_seen[name] = min(first_seen.get(name) or s["start"], s["start"])
+        last_seen[name] = max(last_seen.get(name, ""), s["end"])
 
     icon_index = _build_icon_index()
     apps = []
@@ -112,7 +172,7 @@ def scan_log_file(log_path=LOG_FILE):
     }
 
 
-def extract_sessions_from_log(log_path=LOG_FILE, gap_seconds=60):
+def extract_sessions_from_log(log_path=LOG_FILE, gap_seconds=60, should_stop=None):
     """
     Reconstruct gameplay sessions from tracker_debug.log.
     Consecutive log ticks for the same app within `gap_seconds` are merged
@@ -129,12 +189,18 @@ def extract_sessions_from_log(log_path=LOG_FILE, gap_seconds=60):
 
     open_sessions = {}  # name -> dict
     completed = []
+    checkpoints = {}
     total_lines = 0
     pattern = _TRACKING_PATTERN
 
     with open(log_path, 'r', encoding='utf-8', errors='replace') as f:
-        for line in f:
+        for line in _iter_lines(f, should_stop):
             total_lines += 1
+            if 'Session: ' in line:
+                session = _parse_session_line(line)
+                if session:
+                    _keep_longest(checkpoints, session)
+                    continue
             if 'is active.' not in line or len(line) < 19:
                 continue
             match = pattern.search(line)
@@ -192,6 +258,7 @@ def extract_sessions_from_log(log_path=LOG_FILE, gap_seconds=60):
             "duration_seconds": max(1, cur["ticks"]),
         })
 
+    completed.extend(checkpoints.values())
     completed.sort(key=lambda s: s["start"])
     return {
         "exists": True,

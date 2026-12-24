@@ -5,7 +5,7 @@ from PyQt5.QtWidgets import (
 )
 from PyQt5.QtGui import QPixmap
 from PyQt5.QtCore import Qt
-from src.data.storage import load_sessions, split_session_by_day
+from src.data.storage import load_sessions, merge_active_sessions, split_session_by_day
 
 
 def _format_duration(seconds):
@@ -159,7 +159,9 @@ class GameSessionsDialog(QDialog):
 
         all_sessions = load_sessions()
         if self.tracker_ref is not None:
-            all_sessions = list(all_sessions) + self.tracker_ref.get_active_sessions_snapshot()
+            all_sessions = merge_active_sessions(
+                all_sessions, self.tracker_ref.get_active_sessions_snapshot()
+            )
 
         slices = []
         for s in all_sessions:

@@ -1,3 +1,4 @@
+import logging
 import os
 from PyQt5.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QScrollArea,
@@ -16,9 +17,9 @@ from src.core.tracker import TrackerThread
 from src.core.discord_rpc import DEFAULT_DISCORD_CLIENT_ID, load_settings, save_settings
 from src.data.storage import (
     CACHE_DIR, get_resource_path, load_apps,
-    add_app, remove_app, update_app_path
+    add_app, find_app_by_path, pop_storage_notices, remove_app, update_app_path
 )
-from src.utils.icons import extract_icon
+from src.utils.icons import extract_icon, icon_cache_path
 from src.utils.startup import is_startup_enabled, set_startup_enabled
 from src.utils.updater import check_for_updates
 
@@ -64,6 +65,7 @@ class MainWindow(QMainWindow):
         """)
 
         self._quitting = False
+        self._session_ending = False
         self._tray_notified = False
         self.app_icon = self._load_app_icon()
         self.setWindowIcon(self.app_icon)
@@ -149,6 +151,12 @@ class MainWindow(QMainWindow):
         self.tracker.time_updated.connect(self.on_time_update)
         self.tracker.session_updated.connect(self.on_session_updated)
         self.tracker.start()
+
+        # Tell the user when a data file had to be restored from a backup
+        self.notice_timer = QTimer(self)
+        self.notice_timer.setInterval(5000)
+        self.notice_timer.timeout.connect(self._show_storage_notices)
+        self.notice_timer.start()
 
         # Best-effort periodic update check (silent if offline or unconfigured)
         self.update_timer = QTimer(self)
@@ -343,7 +351,8 @@ class MainWindow(QMainWindow):
             self.calendar_tab.refresh_data()
 
     def on_tray_activated(self, reason):
-        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+        # A double click also emits Trigger first; handling both would toggle twice
+        if reason == QSystemTrayIcon.Trigger:
             if self.isVisible() and not self.isMinimized():
                 self.hide()
             else:
@@ -426,16 +435,24 @@ class MainWindow(QMainWindow):
             self, "Select Executable", "", "Executables (*.exe)"
         )
         if file_path:
+            existing = find_app_by_path(file_path)
+            if existing is not None:
+                QMessageBox.information(
+                    self, "App já adicionado",
+                    f"Este executável já está na lista como \"{existing['name']}\"."
+                )
+                return
             default_name = os.path.splitext(os.path.basename(file_path))[0].title()
             name, ok = QInputDialog.getText(
                 self, "App Name", "Enter a name for this app:", text=default_name
             )
+            name = name.strip()
             if ok and name:
                 self.tracker.flush_now()
                 os.makedirs(CACHE_DIR, exist_ok=True)
-                icon_save_path = os.path.join(CACHE_DIR, f"{os.path.basename(file_path)}.png")
-                extract_icon(file_path, icon_save_path)
-                add_app(name, file_path, icon_save_path)
+                icon_save_path = icon_cache_path(file_path)
+                extracted = extract_icon(file_path, icon_save_path)
+                add_app(name, file_path, icon_save_path if extracted else "")
                 self.tracker.reload_apps()
                 self.refresh_list()
 
@@ -461,7 +478,7 @@ class MainWindow(QMainWindow):
         if file_path:
             self.tracker.flush_now()
             os.makedirs(CACHE_DIR, exist_ok=True)
-            icon_save_path = os.path.join(CACHE_DIR, f"{os.path.basename(file_path)}.png")
+            icon_save_path = icon_cache_path(file_path)
             extracted = extract_icon(file_path, icon_save_path)
             update_app_path(app_id, file_path, icon_save_path if extracted else None)
             self.tracker.reload_apps()
@@ -501,16 +518,42 @@ class MainWindow(QMainWindow):
         if self._update_url:
             QDesktopServices.openUrl(QUrl(self._update_url))
 
+    def _show_storage_notices(self):
+        for message in pop_storage_notices():
+            self.tray_icon.showMessage(
+                "FlingerinoTracker", message, QSystemTrayIcon.Warning, 10000
+            )
+
+    def shutdown(self):
+        """Save everything and end background threads. Safe to call twice."""
+        self.tracker.stop()
+        self.calendar_tab.stop_import()
+        for dialog in self.findChildren(RecoveryDialog):
+            dialog.stop_scan()
+        if self._update_thread is not None:
+            self._update_thread.wait(6000)
+
     def quit_app(self):
         self._quitting = True
-        self.tracker.stop()
+        self.shutdown()
         self.tray_icon.hide()
         QApplication.quit()
 
+    def on_session_ending(self, _manager=None):
+        """Windows is logging off or shutting down: save and do not block it."""
+        self._session_ending = True
+        try:
+            self.tracker.flush_now()
+        except Exception:
+            logging.exception("Could not save data before Windows shutdown")
+        # Another program may still cancel the shutdown; then keep running
+        QTimer.singleShot(5000, self._reset_session_ending)
+
+    def _reset_session_ending(self):
+        self._session_ending = False
+
     def closeEvent(self, event):
-        if self._quitting:
-            self.tracker.stop()
-            self.tray_icon.hide()
+        if self._quitting or self._session_ending:
             event.accept()
         else:
             event.ignore()

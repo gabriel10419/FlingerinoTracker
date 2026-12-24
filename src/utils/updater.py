@@ -1,9 +1,9 @@
+import http.client
 import json
 import re
 import urllib.request
-import urllib.error
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 
 # Configure with "owner/repo" once the GitHub repository is created.
 # Example: GITHUB_REPO = "gabriel/FlingerinoTracker"
@@ -13,7 +13,8 @@ GITHUB_REPO = "gabriel10419/FlingerinoTracker"
 def _parse_version(tag):
     """Parse version strings like 'v1.2.3' or '1.2' into a comparable tuple."""
     nums = re.findall(r'\d+', str(tag or ""))
-    return tuple(int(n) for n in nums[:4]) if nums else ()
+    # Pad to 4 numbers so that '1.0' == '1.0.0' == '1.0.0.0'
+    return tuple(([int(n) for n in nums[:4]] + [0, 0, 0])[:4]) if nums else ()
 
 
 def check_for_updates(repo=GITHUB_REPO, current_version=APP_VERSION, timeout=5):
@@ -41,7 +42,9 @@ def check_for_updates(repo=GITHUB_REPO, current_version=APP_VERSION, timeout=5):
             if resp.status != 200:
                 return None
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
-    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, json.JSONDecodeError):
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+    if not isinstance(data, dict):
         return None
 
     tag = (data.get("tag_name") or "").strip()
@@ -52,7 +55,7 @@ def check_for_updates(repo=GITHUB_REPO, current_version=APP_VERSION, timeout=5):
     local_ver = _parse_version(current_version)
     if remote_ver and local_ver and remote_ver > local_ver:
         return {
-            "version": ".".join(str(x) for x in remote_ver),
+            "version": tag.lstrip("vV"),
             "tag": tag,
             "url": html_url,
             "name": name,

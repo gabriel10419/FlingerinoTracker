@@ -7,9 +7,10 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtCore import Qt, QThread, pyqtSignal, QRectF
 from PyQt5.QtGui import QPainter, QColor, QPen, QFont
 from src.data.storage import (
-    LOG_FILE, load_sessions, split_session_by_day, upsert_sessions_bulk
+    LOG_FILE, load_sessions, merge_active_sessions, split_session_by_day,
+    upsert_sessions_bulk
 )
-from src.core.log_recovery import extract_sessions_from_log
+from src.core.log_recovery import ScanCancelled, extract_sessions_from_log
 
 MONTH_NAMES_PT = [
     "", "Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho",
@@ -60,13 +61,17 @@ class SessionImportThread(QThread):
 
     def run(self):
         try:
-            res = extract_sessions_from_log(self.log_path)
+            res = extract_sessions_from_log(
+                self.log_path, should_stop=self.isInterruptionRequested
+            )
             if res.get("exists"):
                 added = upsert_sessions_bulk(res["sessions"])
                 res["added"] = added
             else:
                 res["added"] = 0
             self.finished_import.emit(res)
+        except ScanCancelled:
+            pass
         except Exception as e:
             self.failed_import.emit(str(e))
 
@@ -167,6 +172,7 @@ class CalendarTab(QWidget):
         self.day_slices = {}   # 'YYYY-MM-DD' -> list of slices
         self.day_totals = {}   # 'YYYY-MM-DD' -> total seconds
         self.color_map = {}    # game_name -> hex color
+        self.import_thread = None
         self.day_buttons = {}  # 'YYYY-MM-DD' -> QPushButton
 
         self._build_ui()
@@ -325,7 +331,7 @@ class CalendarTab(QWidget):
         sessions = load_sessions()
         if self.tracker_ref is not None:
             active = self.tracker_ref.get_active_sessions_snapshot()
-            sessions = list(sessions) + active
+            sessions = merge_active_sessions(sessions, active)
 
         self.day_slices = {}
         self.day_totals = {}
@@ -529,6 +535,12 @@ class CalendarTab(QWidget):
         self.import_thread.finished_import.connect(self._on_import_finished)
         self.import_thread.failed_import.connect(self._on_import_failed)
         self.import_thread.start()
+
+    def stop_import(self):
+        """Cancel a running import and wait for its thread to end."""
+        if self.import_thread is not None:
+            self.import_thread.requestInterruption()
+            self.import_thread.wait()
 
     def _on_import_finished(self, res):
         self.import_btn.setEnabled(True)

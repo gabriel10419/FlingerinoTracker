@@ -5,13 +5,13 @@ Aplicativo desktop em Python/PyQt5 para contabilizar horas de jogos e executáve
 ## Funcionalidades
 
 - **Rastreamento em tempo real (1s)** com escrita em disco em buffer (15s) para reduzir desgaste do SSD.
-- **Proteção contra perda de dados** (escrita atômica com `fsync`, `.bak` automático e backups diários rotativos em `data/backups/`).
+- **Proteção contra perda de dados** (escrita atômica com `fsync`, `.bak` automático e backups diários rotativos em `data/backups/`, restaurados sozinhos se um arquivo corromper).
 - **Adicionar, remover e vincular `.exe`** diretamente pela interface.
 - **Segundo plano na bandeja do Windows** (perto do relógio) e opção **Iniciar com o Windows**.
 - **Instância única** (impede duas cópias contando horas em dobro).
 - **Calendário de atividade** com mapa de cores por horas jogadas no dia e linha do tempo de 24h.
 - **Histórico de sessões por jogo** (clique em um jogo para ver suas sessões e pule direto para o dia no Calendário).
-- **Recuperar do Log** (lê `tracker_debug.log` em streaming para restaurar jogos e sessões).
+- **Recuperar do Log** (lê `tracker_debug.log` em streaming para restaurar jogos e sessões; o log guarda um registro a cada 5 min de jogo e ao fechar).
 - **Discord Rich Presence** pronto para uso (checkbox para ligar/desligar no rodapé e na bandeja).
 - **Verificação automática de atualizações** no GitHub Releases (opcional e silenciosa se estiver offline).
 
@@ -20,6 +20,13 @@ Aplicativo desktop em Python/PyQt5 para contabilizar horas de jogos e executáve
 ```powershell
 pip install -r requirements.txt
 python src/main.py
+```
+
+## Como testar
+
+```powershell
+python -m unittest discover tests
+python verify_tracker.py
 ```
 
 ## Como gerar o `.exe`

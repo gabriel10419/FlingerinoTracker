@@ -4,7 +4,7 @@ from PyQt5.QtWidgets import (
     QAbstractItemView
 )
 from PyQt5.QtCore import Qt, QThread, pyqtSignal
-from src.core.log_recovery import scan_log_file
+from src.core.log_recovery import ScanCancelled, scan_log_file
 from src.data.storage import LOG_FILE, load_apps, upsert_recovered_app
 
 
@@ -24,8 +24,12 @@ class LogScanThread(QThread):
 
     def run(self):
         try:
-            result = scan_log_file(self.log_path)
+            result = scan_log_file(
+                self.log_path, should_stop=self.isInterruptionRequested
+            )
             self.finished_scan.emit(result)
+        except ScanCancelled:
+            pass
         except Exception as e:
             self.failed_scan.emit(str(e))
 
@@ -139,6 +143,15 @@ class RecoveryDialog(QDialog):
         self.scan_thread.finished_scan.connect(self.on_scan_finished)
         self.scan_thread.failed_scan.connect(self.on_scan_failed)
         self.scan_thread.start()
+
+    def stop_scan(self):
+        """Cancel the scan and wait for its thread to end."""
+        self.scan_thread.requestInterruption()
+        self.scan_thread.wait()
+
+    def done(self, result):
+        self.stop_scan()
+        super().done(result)
 
     def on_scan_finished(self, result):
         if not result.get("exists"):

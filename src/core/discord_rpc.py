@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import struct
 import threading
@@ -27,7 +28,7 @@ def load_settings():
         if isinstance(data, dict):
             merged.update(data)
         return merged
-    except (json.JSONDecodeError, OSError):
+    except (ValueError, OSError):
         return dict(DEFAULT_SETTINGS)
 
 
@@ -91,20 +92,20 @@ class DiscordRPCClient:
 
         for idx in range(10):
             pipe_path = rf'\\.\pipe\discord-ipc-{idx}'
+            pipe = None
             try:
                 pipe = open(pipe_path, 'r+b', buffering=0)
                 self._send_packet_to(pipe, 0, {"v": 1, "client_id": self.client_id})
-                # Read handshake response (non-blocking assumption: Discord responds immediately)
-                header = pipe.read(8)
-                if len(header) == 8:
-                    _, length = struct.unpack('<II', header)
-                    if length > 0:
-                        pipe.read(length)
+                self._read_reply_from(pipe)
                 self._pipe = pipe
                 self._connected_client_id = self.client_id
                 return True
             except OSError:
-                continue
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
         return False
 
     def _disconnect_locked(self):
@@ -136,17 +137,24 @@ class DiscordRPCClient:
             "nonce": str(uuid.uuid4()),
         }
         self._send_packet_to(self._pipe, 1, payload)
-        self._read_reply_safe_locked()
+        self._read_reply_from(self._pipe)
 
-    def _read_reply_safe_locked(self):
-        try:
-            header = self._pipe.read(8)
-            if len(header) == 8:
-                _, length = struct.unpack('<II', header)
-                if length > 0:
-                    self._pipe.read(length)
-        except OSError:
-            pass
+    @staticmethod
+    def _read_exact(pipe, size):
+        data = b""
+        while len(data) < size:
+            chunk = pipe.read(size - len(data))
+            if not chunk:
+                raise OSError("Discord closed the pipe")
+            data += chunk
+        return data
+
+    @classmethod
+    def _read_reply_from(cls, pipe):
+        opcode, length = struct.unpack('<II', cls._read_exact(pipe, 8))
+        cls._read_exact(pipe, length)
+        if opcode == 2:  # CLOSE, e.g. invalid client id
+            raise OSError("Discord refused the connection")
 
     def update_activity(self, app_name, total_seconds, session_start_epoch, image_key_or_url=""):
         """Update Discord activity (rate-limited to avoid IPC spam)."""
@@ -181,7 +189,7 @@ class DiscordRPCClient:
             }
             try:
                 self._send_packet_to(self._pipe, 1, payload)
-                self._read_reply_safe_locked()
+                self._read_reply_from(self._pipe)
                 self._last_signature = sig
                 self._last_update_time = now
             except OSError:
@@ -200,3 +208,65 @@ class DiscordRPCClient:
     def close(self):
         with self._lock:
             self._disconnect_locked()
+
+
+class DiscordRPCWorker:
+    """
+    Runs DiscordRPCClient on its own daemon thread. Pipe reads can block for as
+    long as Discord is frozen, so neither the tracker nor the UI may wait on them.
+    Every method returns immediately; only the latest request is kept.
+    """
+
+    def __init__(self, client_id="", enabled=False, default_image=""):
+        self._client = DiscordRPCClient(client_id, enabled, default_image)
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._config = None
+        self._request = None
+        self._closing = False
+        self._thread = threading.Thread(target=self._run, name="DiscordRPC", daemon=True)
+        self._thread.start()
+
+    def configure(self, client_id, enabled, default_image=""):
+        with self._lock:
+            self._config = (client_id, enabled, default_image)
+        self._wake.set()
+
+    def update_activity(self, **activity):
+        with self._lock:
+            self._request = activity
+        self._wake.set()
+
+    def clear(self):
+        with self._lock:
+            self._request = {}
+        self._wake.set()
+
+    def close(self, timeout=1.0):
+        with self._lock:
+            self._closing = True
+        self._wake.set()
+        self._thread.join(timeout)
+
+    def _run(self):
+        while True:
+            self._wake.wait()
+            with self._lock:
+                self._wake.clear()
+                config, self._config = self._config, None
+                request, self._request = self._request, None
+                closing = self._closing
+            try:
+                if closing:
+                    self._client.close()
+                    return
+                if config is not None:
+                    self._client.configure(*config)
+                if request:
+                    self._client.update_activity(**request)
+                elif request is not None:
+                    self._client.clear()
+            except Exception:
+                logging.exception("Discord Rich Presence error")
+                if closing:
+                    return
