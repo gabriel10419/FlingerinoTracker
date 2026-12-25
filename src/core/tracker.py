@@ -18,18 +18,16 @@ MAX_TICK_GAP_SECONDS = 10
 LOG_CHECKPOINT_SECONDS = 300
 
 
-# Setup basic file logging anchored to the app directory (not cwd)
 def setup_logging():
+    """Log to the user data folder, even if something was already logged before."""
     root = logging.getLogger()
-    if root.handlers:
+    if any(isinstance(h, logging.FileHandler) for h in root.handlers):
         return
     os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
-    logging.basicConfig(
-        filename=LOG_FILE,
-        level=logging.INFO,
-        format='%(asctime)s - %(levelname)s - %(message)s',
-        encoding='utf-8'
-    )
+    handler = logging.FileHandler(LOG_FILE, encoding='utf-8')
+    handler.setFormatter(logging.Formatter('%(asctime)s - %(levelname)s - %(message)s'))
+    root.addHandler(handler)
+    root.setLevel(logging.INFO)
 
 
 def _exe_name(path):

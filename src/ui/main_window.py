@@ -16,7 +16,7 @@ from src.ui.game_sessions_dialog import GameSessionsDialog
 from src.core.tracker import TrackerThread
 from src.core.discord_rpc import DEFAULT_DISCORD_CLIENT_ID, load_settings, save_settings
 from src.data.storage import (
-    CACHE_DIR, get_resource_path, load_apps,
+    BASE_PATH, CACHE_DIR, get_resource_path, load_apps,
     add_app, find_app_by_path, pop_storage_notices, remove_app, update_app_path
 )
 from src.utils.icons import extract_icon, icon_cache_path
@@ -306,6 +306,14 @@ class MainWindow(QMainWindow):
         self.discord_checkbox.toggled.connect(self.on_discord_toggled)
         row2.addWidget(self.discord_checkbox)
         row2.addStretch()
+
+        data_btn = QPushButton("Abrir pasta de dados")
+        data_btn.setCursor(Qt.PointingHandCursor)
+        data_btn.setToolTip(BASE_PATH)
+        data_btn.setStyleSheet(hide_btn.styleSheet())
+        data_btn.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(BASE_PATH)))
+        row2.addWidget(data_btn)
         footer_vbox.addLayout(row2)
 
         self.main_layout.addWidget(footer)

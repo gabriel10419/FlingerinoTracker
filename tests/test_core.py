@@ -4,6 +4,7 @@ import io
 import json
 import logging
 import os
+import shutil
 import struct
 import sys
 import tempfile
@@ -18,8 +19,8 @@ os.environ['FLINGERINO_HOME'] = _home.name
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.core import discord_rpc, log_recovery, tracker as tracker_mod
-from src.data import storage
-from src.utils import updater
+from src.data import migration, storage
+from src.utils import startup, updater
 
 logging.disable(logging.CRITICAL)  # expected failures would clutter the output
 
@@ -264,6 +265,187 @@ class DiscordTest(BaseTest):
             worker.close()
         self.assertEqual(sent[1]["args"]["activity"]["state"], "Total: 1h 01m")
         self.assertIsNone(sent[-1]["args"]["activity"])
+
+
+class MigrationTest(BaseTest):
+    def setUp(self):
+        super().setUp()
+        for path in (storage.LOG_FILE, os.path.join(storage.DATA_DIR, 'settings.json')):
+            if os.path.exists(path):
+                os.remove(path)
+        shutil.rmtree(storage.CACHE_DIR, ignore_errors=True)
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.old = temp.name
+
+    def app(self, id_, total, name="G", path="C:/g.exe"):
+        return {"id": id_, "name": name, "path": path, "total_time_seconds": total,
+                "icon_path": os.path.join(self.old, 'cache', 'g.png'), "last_played": None}
+
+    def write_old(self, apps, sessions, log="2026-01-01 10:00:00,000 - INFO - old\n", folder=None):
+        folder = folder or self.old
+        os.makedirs(os.path.join(folder, 'data', 'backups'), exist_ok=True)
+        os.makedirs(os.path.join(folder, 'cache'), exist_ok=True)
+        for name, content in (('data/apps.json', json.dumps({"apps": apps})),
+                              ('data/sessions.json', json.dumps({"sessions": sessions})),
+                              ('data/settings.json', '{"discord_rpc_enabled": false}'),
+                              ('data/backups/apps-2026-01-01.json', '{"apps": []}'),
+                              ('cache/g.png', 'icon'), ('tracker_debug.log', log)):
+            with open(os.path.join(folder, name), 'w', encoding='utf-8') as f:
+                f.write(content)
+
+    def snapshot(self):
+        result = {}
+        for folder, _, files in os.walk(self.old):
+            for name in files:
+                with open(os.path.join(folder, name), 'rb') as f:
+                    result[os.path.join(folder, name)] = f.read()
+        return result
+
+    def migrate(self, folder=None):
+        return migration.migrate_old_data(folder or self.old)
+
+    def total(self):
+        apps = storage.load_apps()
+        self.assertEqual(len(apps), 1)
+        return apps[0]['total_time_seconds']
+
+    def test_everything_is_copied_once_and_originals_stay(self):
+        self.write_old([self.app("a", 500)], [session(NOON, NOON + timedelta(seconds=500), 500)])
+        before = self.snapshot()
+        self.assertTrue(self.migrate())
+        self.assertEqual(self.total(), 500)
+        self.assertEqual(shown_seconds(storage.load_sessions()), 500)
+        self.assertEqual(storage.load_apps()[0]['icon_path'], os.path.join(storage.CACHE_DIR, 'g.png'))
+        for path in (storage.LOG_FILE, os.path.join(storage.CACHE_DIR, 'g.png'),
+                     os.path.join(storage.DATA_DIR, 'settings.json'),
+                     os.path.join(storage.BACKUP_DIR, 'apps-2026-01-01.json')):
+            self.assertTrue(os.path.exists(path), path)
+        self.assertEqual(self.snapshot(), before)
+        self.assertFalse(self.migrate())
+
+    def test_old_version_used_again_adds_only_the_new_time(self):
+        first = session(NOON, NOON + timedelta(seconds=500), 500)
+        self.write_old([self.app("a", 500)], [first])
+        self.migrate()
+        storage.apply_time_deltas({"a": 100})  # played on the new version
+        later = NOON + timedelta(hours=5)
+        self.write_old([self.app("a", 530)], [first, session(later, later + timedelta(seconds=30), 30)])
+        self.assertTrue(self.migrate())
+        self.assertEqual(self.total(), 630)
+        self.assertEqual(shown_seconds(storage.load_sessions()), 530)
+        self.assertFalse(self.migrate())
+
+    def test_separate_history_is_added_to_existing_data(self):
+        storage.save_apps([self.app("new", 100, name="Renamed", path="c:\\G.exe")])
+        storage.save_sessions([session(NOON, NOON + timedelta(seconds=100), 100, name="Renamed")])
+        later = NOON + timedelta(hours=5)
+        self.write_old([self.app("old", 700)], [session(later, later + timedelta(seconds=700), 700)])
+        self.assertTrue(self.migrate())
+        self.assertEqual(self.total(), 800)
+        self.assertEqual({s["name"] for s in storage.load_sessions()}, {"Renamed"})
+        self.assertFalse(self.migrate())
+
+    def test_copies_of_the_same_folder_do_not_double_the_time(self):
+        sessions = [session(NOON, NOON + timedelta(seconds=500), 500)]
+        self.write_old([self.app("a", 500)], sessions)
+        self.migrate()
+        copy = os.path.join(self.old, "copy")
+        self.write_old([self.app("a", 500)], sessions, folder=copy)
+        self.migrate(copy)
+        self.assertEqual(self.total(), 500)
+        self.assertEqual(shown_seconds(storage.load_sessions()), 500)
+
+    def test_interrupted_copy_is_completed(self):
+        self.write_old([self.app("a", 500)], [session(NOON, NOON + timedelta(seconds=500), 500)])
+        with mock.patch.object(migration, '_relink_icons', side_effect=OSError("disk full")):
+            self.assertFalse(self.migrate())
+        self.assertTrue(storage.pop_storage_notices())
+        self.assertTrue(self.migrate())
+        self.assertEqual(self.total(), 500)
+
+    def test_corrupt_old_file_uses_its_backup(self):
+        self.write_old([self.app("a", 500)], [])
+        apps = os.path.join(self.old, 'data', 'apps.json')
+        shutil.copy2(apps, apps + '.bak')
+        with open(apps, 'w') as f:
+            f.write('{"apps": [')
+        self.assertTrue(self.migrate())
+        self.assertEqual(self.total(), 500)
+
+    def test_logs_are_merged_in_time_order(self):
+        with open(storage.LOG_FILE, 'w', encoding='utf-8') as f:
+            f.write("2026-01-01 09:00:00,000 - INFO - a\n2026-01-01 11:00:00,000 - ERROR - c\n  trace\n")
+        self.write_old([], [], log="2026-01-01 09:00:00,000 - INFO - a\n2026-01-01 10:00:00,000 - INFO - b")
+        self.migrate()
+        with open(storage.LOG_FILE, encoding='utf-8') as f:
+            self.assertEqual([line.split(' - ')[-1].strip() for line in f], ["a", "b", "c", "trace"])
+
+    def test_folder_without_data_is_ignored(self):
+        self.assertFalse(self.migrate())
+        self.assertFalse(migration._has_local_data())
+
+    def test_data_folder_is_per_user(self):
+        env = {k: v for k, v in os.environ.items() if k != 'FLINGERINO_HOME'}
+        env['LOCALAPPDATA'] = r"C:\Users\x\AppData\Local"
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(storage.get_base_path(), r"C:\Users\x\AppData\Local\FlingerinoTracker")
+
+
+class StartupTest(unittest.TestCase):
+    KEY = r"Software\FlingerinoTrackerTests"
+
+    def setUp(self):
+        startup.winreg.CreateKey(startup.winreg.HKEY_CURRENT_USER, self.KEY).Close()
+        self.addCleanup(startup.winreg.DeleteKey, startup.winreg.HKEY_CURRENT_USER, self.KEY)
+        env = {k: v for k, v in os.environ.items() if k != 'FLINGERINO_HOME'}
+        for patch in (mock.patch.object(startup, 'RUN_KEY_PATH', self.KEY),
+                      mock.patch.object(sys, 'frozen', True, create=True),
+                      mock.patch.dict(os.environ, env, clear=True)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def register(self, exe, version=startup.APP_VERSION):
+        with mock.patch.object(sys, 'executable', exe), \
+                mock.patch.object(startup, 'APP_VERSION', version):
+            self.assertTrue(startup.set_startup_enabled(True))
+
+    def test_entry_for_a_moved_folder_is_repaired(self):
+        self.register(r"C:\no such folder\FlingerinoTracker.exe")
+        self.assertFalse(startup.is_startup_enabled())
+        self.assertTrue(startup.update_startup_entry())
+        self.assertTrue(startup.is_startup_enabled())
+
+    def test_same_or_newer_copy_is_kept(self):
+        for version in (startup.APP_VERSION, "99.0"):
+            self.register(__file__, version)
+            before = startup._registered_command()
+            self.assertFalse(startup.update_startup_entry())
+            self.assertFalse(startup.is_startup_enabled())
+            self.assertEqual(startup._registered_command(), before)
+
+    def test_older_copy_is_replaced(self):
+        self.register(__file__, "1.0.9")
+        self.assertTrue(startup.update_startup_entry())
+        self.assertTrue(startup.is_startup_enabled())
+
+    def test_copy_without_recorded_version_is_older(self):
+        with mock.patch.object(startup, 'get_startup_command',
+                               return_value=f'"{__file__}" --minimized'):
+            startup.set_startup_enabled(True)
+        self.assertTrue(startup.update_startup_entry())
+        self.assertTrue(startup.is_startup_enabled())
+
+    def test_exe_replaced_in_place_refreshes_the_version(self):
+        self.register(sys.executable, "1.0.9")
+        self.assertTrue(startup.is_startup_enabled())
+        self.assertTrue(startup.update_startup_entry())
+        self.assertEqual(startup._registered_command(), startup.get_startup_command())
+        self.assertFalse(startup.update_startup_entry())
+
+    def test_disabled_startup_stays_disabled(self):
+        self.assertFalse(startup.update_startup_entry())
+        self.assertEqual(startup._registered_command(), "")
 
 
 class UpdaterTest(unittest.TestCase):

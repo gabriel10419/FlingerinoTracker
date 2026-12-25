@@ -5,7 +5,7 @@ Aplicativo desktop em Python/PyQt5 para contabilizar horas de jogos e executáve
 ## Funcionalidades
 
 - **Rastreamento em tempo real (1s)** com escrita em disco em buffer (15s) para reduzir desgaste do SSD.
-- **Proteção contra perda de dados** (escrita atômica com `fsync`, `.bak` automático e backups diários rotativos em `data/backups/`, restaurados sozinhos se um arquivo corromper).
+- **Proteção contra perda de dados** (escrita atômica com `fsync`, `.bak` automático e backups diários rotativos em `data\backups`, restaurados sozinhos se um arquivo corromper).
 - **Adicionar, remover e vincular `.exe`** diretamente pela interface.
 - **Segundo plano na bandeja do Windows** (perto do relógio) e opção **Iniciar com o Windows**.
 - **Instância única** (impede duas cópias contando horas em dobro).
@@ -14,6 +14,12 @@ Aplicativo desktop em Python/PyQt5 para contabilizar horas de jogos e executáve
 - **Recuperar do Log** (lê `tracker_debug.log` em streaming para restaurar jogos e sessões; o log guarda um registro a cada 5 min de jogo e ao fechar).
 - **Discord Rich Presence** pronto para uso (checkbox para ligar/desligar no rodapé e na bandeja).
 - **Verificação automática de atualizações** no GitHub Releases (opcional e silenciosa se estiver offline).
+
+## Onde ficam os dados
+
+Jogos, sessões, ícones e log ficam em `%LOCALAPPDATA%\FlingerinoTracker` (botão **Abrir pasta de dados**), e nada é gravado na pasta do programa. Qualquer cópia do programa usa os mesmos dados.
+
+Até a versão 1.1.0 eles ficavam ao lado do `.exe`. Para atualizar, coloque o `.exe` novo na pasta do antigo e abra-o: os dados são copiados automaticamente, e os originais não são alterados. Se já houver dados em `%LOCALAPPDATA%`, os dois históricos são unidos sem contar a mesma sessão duas vezes.
 
 ## Como rodar pelo código-fonte
 

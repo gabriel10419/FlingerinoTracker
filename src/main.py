@@ -15,8 +15,11 @@ from PyQt5.QtCore import QThread
 from PyQt5.QtWidgets import QApplication, QMessageBox
 from PyQt5.QtGui import QIcon
 from PyQt5.QtNetwork import QLocalServer, QLocalSocket
-from src.data.storage import get_resource_path
+from src.core.tracker import setup_logging
+from src.data.migration import migrate_old_data
+from src.data.storage import BASE_PATH, get_app_path, get_resource_path
 from src.ui.main_window import MainWindow
+from src.utils.startup import update_startup_entry
 
 
 def _instance_key():
@@ -98,6 +101,9 @@ def main():
     app = QApplication(sys.argv)
     _install_excepthook(app)
 
+    # Before the instance check: an older copy may be the one already running
+    startup_changed = update_startup_entry()
+
     # Prevent duplicate instances from double-counting hours
     if _notify_existing_instance():
         sys.exit(0)
@@ -109,6 +115,14 @@ def main():
             if _notify_existing_instance():
                 break
         sys.exit(0)
+
+    # Before the log is opened and before anything reads the user data
+    imported = migrate_old_data()
+    setup_logging()
+    if startup_changed:
+        logging.info("Windows startup now launches %s", sys.executable)
+    if imported:
+        logging.info("Data imported from %s to %s", get_app_path(), BASE_PATH)
 
     # Keep running in the system tray when the main window is hidden/closed
     app.setQuitOnLastWindowClosed(False)

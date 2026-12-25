@@ -16,8 +16,12 @@ def get_app_path():
 
 
 def get_base_path():
-    """Folder that holds user data. FLINGERINO_HOME overrides it (e.g. for tests)."""
-    return os.environ.get('FLINGERINO_HOME') or get_app_path()
+    """
+    Folder that holds user data: %LOCALAPPDATA%\\FlingerinoTracker, the same for every
+    copy of the program. FLINGERINO_HOME overrides it (e.g. for tests).
+    """
+    local = os.environ.get('LOCALAPPDATA') or os.path.join(os.path.expanduser('~'), 'AppData', 'Local')
+    return os.environ.get('FLINGERINO_HOME') or os.path.join(local, 'FlingerinoTracker')
 
 
 def get_resource_path(relative_path):
