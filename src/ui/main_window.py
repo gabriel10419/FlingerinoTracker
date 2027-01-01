@@ -21,7 +21,7 @@ from src.data.storage import (
 )
 from src.utils.icons import extract_icon, icon_cache_path
 from src.utils.startup import is_startup_enabled, set_startup_enabled
-from src.utils.updater import check_for_updates
+from src.utils.updater import APP_VERSION, check_for_updates
 
 UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000  # 6 hours
 
@@ -307,6 +307,10 @@ class MainWindow(QMainWindow):
         row2.addWidget(self.discord_checkbox)
         row2.addStretch()
 
+        version_label = QLabel(f"Versão {APP_VERSION}")
+        version_label.setStyleSheet("color: #888888; font-size: 11px;")
+        row2.addWidget(version_label)
+
         data_btn = QPushButton("Abrir pasta de dados")
         data_btn.setCursor(Qt.PointingHandCursor)
         data_btn.setToolTip(BASE_PATH)
@@ -320,7 +324,7 @@ class MainWindow(QMainWindow):
 
     def setup_tray(self):
         self.tray_icon = QSystemTrayIcon(self.app_icon, self)
-        self.tray_icon.setToolTip("FlingerinoTracker")
+        self.tray_icon.setToolTip(f"FlingerinoTracker v{APP_VERSION}")
 
         tray_menu = QMenu()
 
@@ -469,7 +473,8 @@ class MainWindow(QMainWindow):
             self,
             "Remover app",
             f"Tem certeza que deseja remover \"{app_name}\" da lista?\n\n"
-            "Os registros no tracker_debug.log não serão apagados.",
+            "As sessões continuam no histórico, e as horas voltam se você "
+            "adicionar de novo com o mesmo nome.",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
@@ -484,6 +489,14 @@ class MainWindow(QMainWindow):
             self, f"Selecionar executável para {app_name}", "", "Executables (*.exe)"
         )
         if file_path:
+            existing = find_app_by_path(file_path)
+            if existing is not None and existing['id'] != app_id:
+                QMessageBox.information(
+                    self, "Executável em uso",
+                    f"Este executável já está vinculado a \"{existing['name']}\". "
+                    "Remova esse item antes, senão os dois contariam o mesmo tempo."
+                )
+                return
             self.tracker.flush_now()
             os.makedirs(CACHE_DIR, exist_ok=True)
             icon_save_path = icon_cache_path(file_path)

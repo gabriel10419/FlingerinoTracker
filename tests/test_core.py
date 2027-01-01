@@ -84,6 +84,25 @@ class StorageTest(BaseTest):
         self.assertEqual(storage.add_app("B", "c:\\games\\A.EXE", "")["id"], first["id"])
 
 
+    def test_time_returns_when_a_removed_game_is_added_again(self):
+        mario = storage.add_app("Mario", "C:/Dolphin.exe", "")
+        storage.apply_time_deltas({mario["id"]: 5000}, {mario["id"]: "2026-01-10 13:00:00"})
+        storage.save_sessions([session(NOON, NOON + timedelta(hours=1), 3600, name="Mario")])
+        storage.remove_app(mario["id"])
+        zelda = storage.add_app("Zelda", "C:/Dolphin.exe", "")
+        self.assertEqual(zelda["total_time_seconds"], 0)
+        storage.remove_app(zelda["id"])
+        again = storage.add_app("mario", "C:/Dolphin.exe", "")
+        self.assertEqual((again["total_time_seconds"], again["last_played"]), (5000, "2026-01-10 13:00:00"))
+
+    def test_recovered_game_does_not_share_an_exe(self):
+        storage.add_app("Zelda", "C:/Dolphin.exe", "")
+        mario, created = storage.upsert_recovered_app("Mario", 3600, path="c:\\dolphin.exe")
+        self.assertEqual((created, mario["path"]), (True, ""))
+        linked = storage.add_app("Mario", "C:/other.exe", "")
+        self.assertEqual((linked["id"], linked["total_time_seconds"]), (mario["id"], 3600))
+
+
 class SessionTest(BaseTest):
     def test_suspended_time_is_not_playtime(self):
         self.assertEqual(shown_seconds([session(NOON, NOON + timedelta(hours=20), 121)]), 121)
@@ -337,14 +356,23 @@ class MigrationTest(BaseTest):
         self.assertFalse(self.migrate())
 
     def test_separate_history_is_added_to_existing_data(self):
-        storage.save_apps([self.app("new", 100, name="Renamed", path="c:\\G.exe")])
-        storage.save_sessions([session(NOON, NOON + timedelta(seconds=100), 100, name="Renamed")])
+        storage.save_apps([self.app("new", 100, path="D:/other/g.exe")])
+        storage.save_sessions([session(NOON, NOON + timedelta(seconds=100), 100)])
         later = NOON + timedelta(hours=5)
         self.write_old([self.app("old", 700)], [session(later, later + timedelta(seconds=700), 700)])
         self.assertTrue(self.migrate())
         self.assertEqual(self.total(), 800)
-        self.assertEqual({s["name"] for s in storage.load_sessions()}, {"Renamed"})
+        self.assertEqual(shown_seconds(storage.load_sessions()), 800)
         self.assertFalse(self.migrate())
+
+    def test_games_sharing_an_emulator_are_not_mixed(self):
+        storage.save_apps([self.app("z", 60, name="Zelda", path="C:/Dolphin.exe")])
+        self.write_old([self.app("m", 3600, name="Mario", path="c:\\dolphin.exe")],
+                       [session(NOON, NOON + timedelta(hours=1), 3600, name="Mario")])
+        self.assertTrue(self.migrate())
+        self.assertEqual({a["name"]: (a["total_time_seconds"], a["path"]) for a in storage.load_apps()},
+                         {"Zelda": (60, "C:/Dolphin.exe"), "Mario": (3600, "")})
+        self.assertEqual([s["name"] for s in storage.load_sessions()], ["Mario"])
 
     def test_copies_of_the_same_folder_do_not_double_the_time(self):
         sessions = [session(NOON, NOON + timedelta(seconds=500), 500)]

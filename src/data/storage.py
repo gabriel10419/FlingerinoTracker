@@ -35,6 +35,7 @@ BASE_PATH = get_base_path()
 DATA_DIR = os.path.join(BASE_PATH, 'data')
 DATA_FILE = os.path.join(DATA_DIR, 'apps.json')
 SESSIONS_FILE = os.path.join(DATA_DIR, 'sessions.json')
+REMOVED_FILE = os.path.join(DATA_DIR, 'removed_apps.json')
 BACKUP_DIR = os.path.join(DATA_DIR, 'backups')
 CACHE_DIR = os.path.join(BASE_PATH, 'cache')
 LOG_FILE = os.path.join(BASE_PATH, 'tracker_debug.log')
@@ -229,20 +230,56 @@ def find_app_by_path(path):
     return next((a for a in load_apps() if normalize_path(a['path']) == target), None)
 
 
+def unused_path(apps, path):
+    """Return path, or "" if a listed app uses it: both would count the same playtime."""
+    target = normalize_path(path)
+    return "" if any(target and normalize_path(a['path']) == target for a in apps) else path
+
+
+def _load_removed():
+    try:
+        return _read_json_list(REMOVED_FILE, 'removed')
+    except (OSError, ValueError):
+        return []
+
+
+def _previous_history(name):
+    """Return (seconds, last played) of a game that was removed from the list."""
+    key = name.strip().lower()
+    totals = [a for a in _load_removed()
+              if isinstance(a, dict) and str(a.get('name', '')).strip().lower() == key]
+    sessions = [s for s in load_sessions() if s['name'].strip().lower() == key]
+    # The sessions may lack time recovered from old logs, so the larger one wins
+    seconds = max([sum(s.get('duration_seconds') or 0 for s in sessions)]
+                  + [a.get('total_time_seconds') or 0 for a in totals])
+    dates = [s.get('end') for s in sessions] + [a.get('last_played') for a in totals]
+    return seconds, max((d for d in dates if d), default=None)
+
+
 def add_app(name, path, icon_path):
+    """Add a game. One that was removed before, with the same name, gets its time back."""
     with _storage_lock:
         existing = find_app_by_path(path)
         if existing is not None:
             return existing
 
         apps = load_apps()
+        same_name = [a for a in apps if a['name'].strip().lower() == name.strip().lower()]
+        unlinked = next((a for a in same_name if not a['path'].strip()), None)
+        if unlinked is not None:
+            unlinked['path'] = path
+            unlinked['icon_path'] = icon_path or unlinked['icon_path']
+            save_apps(apps)
+            return unlinked
+
+        seconds, last_played = (0, None) if same_name else _previous_history(name)
         new_app = {
             "id": str(uuid.uuid4()),
             "name": name,
             "path": path,
             "icon_path": icon_path,
-            "total_time_seconds": 0,
-            "last_played": None
+            "total_time_seconds": seconds,
+            "last_played": last_played
         }
         apps.append(new_app)
         save_apps(apps)
@@ -255,6 +292,11 @@ def remove_app(app_id):
         new_apps = [app for app in apps if app.get('id') != app_id]
         if len(new_apps) == len(apps):
             return False
+        gone = [app for app in apps if app.get('id') == app_id]
+        names = {a['name'].strip().lower() for a in gone}
+        kept = [a for a in _load_removed()
+                if isinstance(a, dict) and str(a.get('name', '')).strip().lower() not in names]
+        _atomic_write_json(REMOVED_FILE, {"removed": kept + gone})
         save_apps(new_apps)
         return True
 
@@ -319,14 +361,14 @@ def upsert_recovered_app(name, total_time_seconds, last_played=None, path="", ic
                 if not app.get('icon_path') and icon_path:
                     app['icon_path'] = icon_path
                 if not app.get('path') and path:
-                    app['path'] = path
+                    app['path'] = unused_path(apps, path)
                 save_apps(apps)
                 return app, False
 
         new_app = {
             "id": str(uuid.uuid4()),
             "name": name,
-            "path": path,
+            "path": unused_path(apps, path),
             "icon_path": icon_path,
             "total_time_seconds": total_time_seconds,
             "last_played": last_played

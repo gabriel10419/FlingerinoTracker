@@ -115,11 +115,10 @@ def _seconds_by_game(sessions):
 
 
 def _find_same_app(app, local_apps):
-    path = storage.normalize_path(app['path'])
+    # Not by exe: one emulator may have been tracked under a different name per game
     name = app['name'].strip().lower()
     for same in (
         lambda a: a['id'] == app['id'],
-        lambda a: path and storage.normalize_path(a['path']) == path,
         lambda a: a['name'].strip().lower() == name,
     ):
         found = next((a for a in local_apps if same(a)), None)
@@ -150,6 +149,8 @@ def _merge(folder, imported):
         for old, current in matches:
             total = old['total_time_seconds']
             if current is None:
+                old['total_time_seconds'] = max(total, after.get(old['name'].strip().lower(), 0))
+                old['path'] = storage.unused_path(apps, old['path'])
                 apps.append(old)
                 continue
             key = current['name'].strip().lower()
