@@ -75,7 +75,7 @@ class EmulatorCard(QWidget):
             text, color, detail = "Fechado", "#888888", self._path
         else:
             titles, game = status
-            detail = "Título lido: " + (titles[0] if titles else "(nenhuma janela)")
+            detail = "Título lido: " + (" ".join(titles[0].split()) if titles else "(nenhuma janela)")
             if game == NO_GAME:
                 text, color = "Aberto, sem jogo", "#aaaaaa"
             elif game == UNKNOWN:

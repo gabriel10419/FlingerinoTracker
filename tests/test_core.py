@@ -291,6 +291,57 @@ class TitleTest(unittest.TestCase):
             self.assertIsNone(emulators._retroarch_game(process))
 
 
+class FixedTitleTest(unittest.TestCase):
+    """Emulators whose title is always the same: the game comes from their files."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = folder.name
+        self.process = unittest.mock.Mock()
+        self.process.exe.return_value = os.path.join(self.folder, "emu.exe")
+        self.process.create_time.return_value = 1000
+
+    def write(self, name, text, when=2000):
+        path = os.path.join(self.folder, name)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.utime(path, (when, when))
+
+    def test_zsnes(self):
+        self.assertEqual(emulators.emulator_kind("zsnesw.exe")[0], "zsnesw")
+        self.assertEqual(emulators.parse_titles("zsnesw", ["ZSNES"]), emulators.UNKNOWN)
+        info = "This is the info for the last game you ran.\n\nFile: Asterix (Europe).smc Header: No\n"
+        self.write("zsnesw.cfg", "RomInfo=1\n")
+        self.write("rominfo.txt", info, when=500)  # from the last time it was open
+        self.assertEqual(emulators._zsnes_game(self.process), emulators.NO_GAME)
+        self.write("rominfo.txt", info)
+        self.assertEqual(emulators._zsnes_game(self.process), ("file:asterix", "Asterix"))
+        self.write("rominfo.txt", info, when=500)
+        self.write("zsnesw.cfg", "RomInfo=0\n")
+        self.assertIsNone(emulators._zsnes_game(self.process))
+
+    def test_phoenix(self):
+        kind = emulators.emulator_kind("PhoenixEmuProject.exe")[0]
+        self.assertEqual(kind, "phoenixemuproject")
+        self.assertEqual(emulators.parse_titles(kind, ["Проект эмуляции - «Феникс» в.2.8.JAG"]), emulators.UNKNOWN)
+
+        def opened(*paths):
+            self.process.open_files.return_value = [unittest.mock.Mock(path=p) for p in paths]
+            return emulators._phoenix_game(self.process)
+        self.assertEqual(opened("C:/p/3DO/x.states"), emulators.NO_GAME)
+        self.assertEqual(opened("C:/p/3DO/NVRAM.ram", "D:/g/Doctor Hauzer (English v1.2.1).iso"),
+                         ("file:doctor hauzer", "Doctor Hauzer"))
+        self.assertIsNone(opened("C:/p/3DO/NVRAM.ram"))
+
+    def test_ryujinx_with_its_own_title_bar(self):
+        for title in ("Ryujinx 1.4.0\nSuper Mario Odyssey\nv1.4.1\n(0100000000010000) (64-bit)",
+                      "Ryujinx 1.4.0 - Super Mario Odyssey v1.4.1 (0100000000010000) (64-bit)"):
+            self.assertEqual(emulators.parse_titles("ryujinx", [title]),
+                             ("id:0100000000010000", "Super Mario Odyssey"))
+        self.assertEqual(emulators.parse_titles("ryujinx", ["Ryujinx 1.4.0"]), emulators.NO_GAME)
+
+
 class EmulatorTest(BaseTest):
     EXE = "C:/Dolphin/Dolphin.exe"
     MENU = ["Dolphin 2412"]

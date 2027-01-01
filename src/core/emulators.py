@@ -27,7 +27,7 @@ KEEP = 'keep'            # temporary title; whatever was running still is
 
 SWITCH_SECONDS = 5       # ignore titles that only flash while a game loads
 UNKNOWN_SECONDS = 60     # an unnamed game must run this long to get its own entry
-FILE_CHECK_SECONDS = 30
+FILE_CHECK_SECONDS = 10
 
 # exe name -> (kind, display name). The kind keeps the identity of a game when the
 # emulator is updated or moved to another folder.
@@ -49,12 +49,14 @@ _KINDS = (
     (r'shadps4', 'shadps4', 'shadPS4'),
     (r'project64', 'project64', 'Project64'),
     (r'ryujinx', 'ryujinx', 'Ryujinx'),
+    (r'^zsnes', 'zsnesw', 'ZSNES'),
+    (r'^phoenixemu', 'phoenixemuproject', 'Phoenix'),
 )
 
 _ROM_EXTENSIONS = frozenset((
     '.iso .gcm .gcz .rvz .wbfs .wia .wad .ciso .cso .zso .chd .cue .gdi .cdi .pbp .mds .nrg .nsp .xci '
     '.nes .fds .sfc .smc .gb .gbc .gba .nds .3ds .cci .cia .cxi .n64 .z64 .v64 .md .smd .gen '
-    '.32x .sms .gg .pce .ws .wsc .ngc .a26 .a78 .lnx .wua .wud .wux .rpx .xex .zar .m3u'
+    '.j64 .jag .col .32x .sms .gg .pce .ws .wsc .ngc .a26 .a78 .lnx .wua .wud .wux .rpx .xex .zar .m3u'
 ).split())
 # Too common to trust as an open file, but meaningful when passed to the emulator
 _ARGUMENT_EXTENSIONS = _ROM_EXTENSIONS | {'.bin', '.zip', '.7z', '.elf', '.dol', '.img'}
@@ -208,6 +210,10 @@ def _project64(title):
 
 def _ryujinx(title):
     # Ryujinx 1.2 - Game v1.0.0 (0100000000010000) (64-bit)
+    # With its own title bar, each part is in a line: Ryujinx 1.2\nGame\nv1.0.0\n(0100...) (64-bit)
+    lines = [line.strip() for line in title.splitlines()]
+    if len(lines) > 1:
+        title = f"{lines[0]} - {' '.join(line for line in lines[1:] if line)}"
     match = re.search(r' - (.+?)(?: v[\d.]+)? \(([0-9A-F]{16})\)', title, re.IGNORECASE)
     return _by_id(match.group(2), match.group(1)) if match else NO_GAME
 
@@ -218,6 +224,8 @@ _PARSERS = {
     'rpcs3': _rpcs3, 'snes9x': _snes9x, 'xenia': _xenia, 'cemu': _cemu, 'melonds': _melonds,
     'retroarch': _retroarch, 'vita3k': _vita3k, 'shadps4': _shadps4, 'project64': _project64,
     'ryujinx': _ryujinx,
+    # The title is always the same; see _FILE_SOURCES
+    'zsnesw': lambda title: UNKNOWN, 'phoenixemuproject': lambda title: UNKNOWN,
 }
 
 _NOISE = re.compile(
@@ -234,7 +242,7 @@ def _generic(kind, title):
     token = token if len(token) > 2 else kind
     separator = next((s for s in (' | ', ' - ', ' – ', ' — ') if s in title), None)
     parts = [p.strip() for p in title.split(separator)] if separator else [title.strip()]
-    parts = [p for p in parts if p and token not in p.lower() and not _NOISE.match(p)]
+    parts = [p for p in parts if p and token not in p.lower() and p.lower() not in kind and not _NOISE.match(p)]
     if not parts:
         return UNSURE
     name = parts[0] if separator == ' | ' else (separator or ' ').join(parts)
@@ -291,11 +299,41 @@ def _retroarch_game(process):
         return None
 
 
+def _zsnes_game(process):
+    """ZSNES writes rominfo.txt when it loads a game, unless that option is off."""
+    folder = os.path.dirname(process.exe())
+    try:
+        path = os.path.join(folder, 'rominfo.txt')
+        if os.path.getmtime(path) >= process.create_time():
+            with open(path, 'r', encoding='mbcs', errors='replace') as f:
+                match = re.search(r'^File: (.+?)\s+Header:', f.read(), re.MULTILINE)
+            if match:
+                return game_from_file(match.group(1))
+        with open(os.path.join(folder, 'zsnesw.cfg'), 'r', encoding='mbcs', errors='replace') as f:
+            return NO_GAME if re.search(r'^RomInfo=1', f.read(), re.MULTILINE) else None
+    except OSError:
+        return None
+
+
+def _phoenix_game(process):
+    """Phoenix keeps the disc image open while the console is turned on."""
+    names = [f.path for f in process.open_files()]
+    for path in names:
+        if os.path.splitext(path)[1].lower() in _ROM_EXTENSIONS:
+            return game_from_file(path)
+    # The memory of the console is open too, even if the game is not
+    return None if any(p.lower().endswith('nvram.ram') for p in names) else NO_GAME
+
+
+_FILE_SOURCES = {'retroarch': _retroarch_game, 'zsnesw': _zsnes_game, 'phoenixemuproject': _phoenix_game}
+
+
 def game_from_process(pid, kind):
-    """Identify the game by the files of the emulator. Returns a Game or None."""
+    """Identify the game by the files of the emulator. Returns a Game, NO_GAME or None."""
     try:
         process = psutil.Process(pid)
-        game = _retroarch_game(process) if kind == 'retroarch' else None
+        find = _FILE_SOURCES.get(kind)
+        game = find(process) if find else None
         if game:
             return game
         for argument in process.cmdline()[1:]:
