@@ -18,7 +18,7 @@ _home = tempfile.TemporaryDirectory(prefix="flingerino-tests-", ignore_cleanup_e
 os.environ['FLINGERINO_HOME'] = _home.name
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from src.core import discord_rpc, log_recovery, tracker as tracker_mod
+from src.core import discord_rpc, emulators, log_recovery, tracker as tracker_mod
 from src.data import migration, storage
 from src.utils import startup, updater
 
@@ -231,6 +231,194 @@ class TrackerTest(BaseTest):
         self.tracker.flush_now()
         self.assertEqual(self.total(), 10)
         self.assertEqual(shown_seconds(storage.load_sessions()), 10)
+
+
+class TitleTest(unittest.TestCase):
+    def game(self, exe, *titles):
+        return emulators.parse_titles(emulators.emulator_kind(exe)[0], list(titles))
+
+    def test_games_are_read_from_the_title(self):
+        cases = [
+            ("Dolphin.exe", "Dolphin 2412 | JIT64 DC | Vulkan | HLE | Super Mario Galaxy (RMGE01)",
+             "id:RMGE01", "Super Mario Galaxy"),
+            ("azahar.exe", "Azahar 2123.1 | Pokemon X | Primary Window", "title:pokemon x", "Pokemon X"),
+            ("pcsx2-qt.exe", "God of War II", "title:god of war ii", "God of War II"),
+            ("duckstation-qt-x64-ReleaseLTCG.exe", "Ape Escape", "title:ape escape", "Ape Escape"),
+            ("flycast.exe", "Flycast - CRAZY TAXI", "title:crazy taxi", "CRAZY TAXI"),
+            ("mGBA.exe", "mGBA - METROID - ZERO (59.7 fps) - 0.10.3", "title:metroid - zero", "METROID - ZERO"),
+            ("PPSSPPWindows64.exe", "PPSSPP v1.18.1 - ULUS10041 : Lumines", "id:ULUS10041", "Lumines"),
+            ("rpcs3.exe", "FPS: 59.94 | Vulkan | 0.0.35-1 | Demon's Souls [BLUS30443]", "id:BLUS30443", "Demon's Souls"),
+            ("snes9x-x64.exe", "Chrono Trigger (USA) - Snes9x 1.63", "file:chrono trigger", "Chrono Trigger"),
+            ("xenia_canary_netplay.exe", "xenia-canary (a@b on c) | [4D5307E6 v1.0] Halo 3 <Vulkan> | 30.00 FPS",
+             "id:4D5307E6", "Halo 3"),
+            ("Cemu.exe", "Cemu 2.6 - FPS: 30.00 [Vulkan] [NVIDIA GPU] [TitleId: 00050000-101c9400] [Online] Zelda [EU v208]",
+             "id:00050000-101C9400", "Zelda"),
+            ("Vita3K.exe", "Vita3K v0.2 | Gravity Rush (PCSA00011) | Vulkan | 30 FPS", "id:PCSA00011", "Gravity Rush"),
+            ("shadPS4.exe", "shadPS4 v0.9.0 | CUSA00900 - Bloodborne <01.09>", "id:CUSA00900", "Bloodborne"),
+            ("Project64.exe", "Super Mario 64 (U) - Project64 3.0.1", "title:super mario 64 (u)", "Super Mario 64 (U)"),
+            ("Ryujinx.exe", "Ryujinx 1.2.1 - Celeste v1.0.0 (01002B30028F6000) (64-bit)", "id:01002B30028F6000", "Celeste"),
+            ("neweMu.exe", "newemu 1.2 | Some Game (64-bit) | 1.0.3 | NVIDIA | 60 FPS", "title:some game", "Some Game"),
+        ]
+        for exe, title, key, name in cases:
+            self.assertEqual(self.game(exe, title), (key, name), exe)
+
+    def test_menus_are_not_games(self):
+        for exe, title in (
+            ("Dolphin.exe", "Dolphin 2412"), ("azahar.exe", "Azahar 2123.1"), ("pcsx2-qt.exe", "PCSX2 v2.2.0"),
+            ("duckstation-qt.exe", "DuckStation 0.1-7294"), ("flycast.exe", "Flycast"), ("mGBA.exe", "mGBA - 0.10.3"),
+            ("PPSSPPWindows64.exe", "PPSSPP v1.18.1"), ("rpcs3.exe", "RPCS3 0.0.35-1 Alpha | HEAD"),
+            ("snes9x.exe", "Snes9x 1.63"), ("xenia.exe", "xenia-canary (a@b on c) <Vulkan>"), ("Cemu.exe", "Cemu 2.6"),
+            ("melonDS.exe", "melonDS 1.0"), ("retroarch.exe", "RetroArch"), ("shadPS4.exe", "shadPS4 v0.9.0"),
+        ):
+            self.assertEqual(self.game(exe, title), emulators.NO_GAME, exe)
+        self.assertEqual(self.game("pcsx2-qt.exe", "PCSX2 v2.2.0", "PCSX2 Settings"), emulators.NO_GAME)
+
+    def test_running_game_without_a_name(self):
+        for exe, title in (("melonDS.exe", "[60/60] melonDS 1.0"), ("retroarch.exe", "RetroArch Snes9x 1.62"),
+                           ("Dolphin.exe", "Dolphin 2412 | JIT64 DC | Vulkan | HLE")):
+            self.assertEqual(self.game(exe, title), emulators.UNKNOWN, exe)
+        self.assertEqual(emulators.game_from_file("D:/r/Sonic (USA) (Disc 2).chd"), ("file:sonic", "Sonic"))
+
+    def test_retroarch_history(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with open(os.path.join(folder, 'content_history.lpl'), 'w') as f:
+                json.dump({"items": [{"path": "D:\\\\a.zip#Mega Man X (USA).sfc", "label": ""}]}, f)
+            process = mock.Mock()
+            process.exe.return_value = os.path.join(folder, 'retroarch.exe')
+            process.create_time.return_value = time.time() - 60
+            self.assertEqual(emulators._retroarch_game(process), ("file:mega man x", "Mega Man X"))
+            process.create_time.return_value = time.time() + 60
+            self.assertIsNone(emulators._retroarch_game(process))
+
+
+class EmulatorTest(BaseTest):
+    EXE = "C:/Dolphin/Dolphin.exe"
+    MENU = ["Dolphin 2412"]
+
+    def setUp(self):
+        super().setUp()
+        self.now = 1000.0
+        self.titles = self.MENU
+        self.open = True
+        patcher = mock.patch.object(tracker_mod, 'window_titles', lambda pids: {p: self.titles for p in pids})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        files = mock.patch.object(emulators, 'game_from_process', return_value=None)
+        files.start()
+        self.addCleanup(files.stop)
+        no_log = mock.patch.object(tracker_mod, 'setup_logging')  # would keep the log file open
+        no_log.start()
+        self.addCleanup(no_log.stop)
+        self.tracker = tracker_mod.TrackerThread()
+        self.tracker._list_processes = lambda: (
+            [{'name': 'Dolphin.exe', 'exe': self.EXE, 'pid': 7, 'started': 1.0}] if self.open else [])
+
+    def add(self, kind='dolphin'):
+        emulator = storage.add_emulator("Dolphin", kind, self.EXE, "")
+        self.tracker.reload_apps()
+        return emulator
+
+    def play(self, seconds, *titles):
+        self.titles = list(titles) or self.MENU
+        for _ in range(seconds):
+            self.tracker._tick(self.now, NOON + timedelta(seconds=self.now - 1000))
+            self.now += 1
+
+    def totals(self):
+        self.tracker.flush_now()
+        return {a['name']: a['total_time_seconds'] for a in storage.load_apps()}
+
+    @staticmethod
+    def title(name, code):
+        return f"Dolphin 2412 | JIT64 DC | Vulkan | HLE | {name} ({code})"
+
+    def test_each_game_has_its_own_time_and_the_menu_has_none(self):
+        self.add()
+        self.play(50)
+        self.play(101, self.title("Mario", "RMGE01"))
+        self.play(20)
+        self.play(61, self.title("Zelda", "RZDE01"))
+        self.play(20)
+        self.play(31, self.title("Mario", "RMGE01"))
+        self.play(10)
+        totals = self.totals()
+        self.assertEqual(set(totals), {"Mario", "Zelda"})
+        self.assertAlmostEqual(totals["Mario"], 130, delta=12)   # up to 5s to notice each end
+        self.assertAlmostEqual(totals["Zelda"], 60, delta=6)
+        seconds = {}
+        for s in storage.load_sessions():
+            seconds[s["name"]] = seconds.get(s["name"], 0) + s["duration_seconds"]
+        self.assertEqual(seconds, totals)
+
+    def test_old_entry_of_the_emulator_keeps_its_hours_and_can_be_joined(self):
+        old = storage.add_app("Mario Galaxy", self.EXE, "")
+        storage.apply_time_deltas({old["id"]: 77308})
+        storage.save_sessions([session(NOON - timedelta(days=9), NOON - timedelta(days=8), 77308, name="Mario Galaxy")])
+        self.add()
+        self.play(61, self.title("Super Mario Galaxy", "RMGE01"))
+        self.assertEqual(self.totals(), {"Mario Galaxy": 77308, "Super Mario Galaxy": 60})
+        new = storage.load_apps()[1]
+        self.assertEqual(new["maybe_same_as"], "Mario Galaxy")
+        self.tracker.rename_game(new["id"], "Mario Galaxy")  # while it is running
+        self.play(40, self.title("Super Mario Galaxy", "RMGE01"))
+        self.open = False
+        self.play(2)
+        self.assertEqual(self.totals(), {"Mario Galaxy": 77308 + 100})
+        self.assertEqual({s["name"] for s in storage.load_sessions()}, {"Mario Galaxy"})
+        self.assertEqual(sum(s["duration_seconds"] for s in storage.load_sessions()), 77308 + 100)
+        self.open = True
+        self.play(31, self.title("Super Mario Galaxy", "RMGE01"))
+        self.assertEqual(list(self.totals()), ["Mario Galaxy"])
+
+    def test_unidentified_games_are_kept_apart(self):
+        self.add(kind='melonds')
+        running = "[60/60] melonDS 1.0"
+        self.play(30, running)
+        self.assertEqual(self.totals(), {})
+        self.play(91, running)
+        self.play(10, "melonDS 1.0")
+        self.play(101, running)
+        totals = self.totals()
+        self.assertEqual(len(totals), 2)
+        self.assertTrue(all(n.startswith("Jogo desconhecido") for n in totals))
+        first, second = storage.load_apps()
+        self.tracker.rename_game(first["id"], "Pokemon")
+        self.tracker.rename_game(second["id"], "pokemon")
+        self.assertEqual(self.totals(), {"Pokemon": sum(totals.values())})
+
+    def test_removed_game_returns_as_the_user_chose(self):
+        self.add()
+        for from_zero, expected in ((False, 100), (True, 40)):
+            self.play(101 if not from_zero else 1, self.title("Mario", "RMGE01"))
+            self.open = False
+            self.play(2)
+            self.totals()
+            storage.remove_app(storage.load_apps()[0]["id"], restart_from_zero=from_zero)
+            self.tracker.reload_apps()
+            self.open = True
+            before = sum(s["duration_seconds"] for s in storage.load_sessions())
+            self.assertGreaterEqual(before, 100)
+            self.play(41, self.title("Mario", "RMGE01"))
+            extra = 40 if not from_zero else 0
+            self.assertEqual(self.totals(), {"Mario": expected + extra})
+        app = storage.load_apps()[0]
+        storage.set_count_from_zero(app["id"], False)
+        self.assertEqual(storage.load_apps()[0]["total_time_seconds"],
+                         sum(s["duration_seconds"] for s in storage.load_sessions()))
+
+    def test_pc_game_with_the_same_name_is_separate(self):
+        storage.add_app("Sonic Unleashed", "C:/pc/UnleashedRecomp.exe", "")
+        self.add()
+        self.play(31, self.title("Sonic Unleashed", "RSVE8P"))
+        self.assertEqual(self.totals(), {"Sonic Unleashed": 0, "Sonic Unleashed (Dolphin)": 30})
+
+    def test_removing_the_emulator_restores_the_old_entry(self):
+        storage.add_app("Mario Galaxy", self.EXE, "")
+        emulator = self.add()
+        self.assertEqual(storage.load_apps()[0]["path"], "")
+        storage.remove_emulator(emulator["id"])
+        self.assertEqual(storage.load_apps()[0]["path"], self.EXE)
+        self.assertEqual(storage.load_emulators(), [])
 
 
 class DiscordTest(BaseTest):

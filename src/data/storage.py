@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import re
 import shutil
 import threading
 import time
@@ -36,6 +37,7 @@ DATA_DIR = os.path.join(BASE_PATH, 'data')
 DATA_FILE = os.path.join(DATA_DIR, 'apps.json')
 SESSIONS_FILE = os.path.join(DATA_DIR, 'sessions.json')
 REMOVED_FILE = os.path.join(DATA_DIR, 'removed_apps.json')
+EMULATORS_FILE = os.path.join(DATA_DIR, 'emulators.json')
 BACKUP_DIR = os.path.join(DATA_DIR, 'backups')
 CACHE_DIR = os.path.join(BASE_PATH, 'cache')
 LOG_FILE = os.path.join(BASE_PATH, 'tracker_debug.log')
@@ -201,6 +203,9 @@ def _sanitize_apps(items):
         for field in ('path', 'icon_path'):
             if not isinstance(app.get(field), str):
                 app[field] = ""
+        keys = app.get('game_keys', [])
+        if not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):
+            app['game_keys'] = []
         total = app.get('total_time_seconds')
         if isinstance(total, bool) or not isinstance(total, (int, float)):
             app['total_time_seconds'] = 0
@@ -231,9 +236,10 @@ def find_app_by_path(path):
 
 
 def unused_path(apps, path):
-    """Return path, or "" if a listed app uses it: both would count the same playtime."""
+    """Return path, or "" if a listed app or emulator uses it: both would count the same time."""
     target = normalize_path(path)
-    return "" if any(target and normalize_path(a['path']) == target for a in apps) else path
+    used = {normalize_path(a['path']) for a in apps + load_emulators()}
+    return "" if target and target in used else path
 
 
 def _load_removed():
@@ -243,17 +249,44 @@ def _load_removed():
         return []
 
 
+def _name_key(name):
+    return str(name or "").strip().lower()
+
+
+def _forget_removed(name):
+    removed = _load_removed()
+    kept = [a for a in removed if isinstance(a, dict) and _name_key(a.get('name')) != _name_key(name)]
+    if len(kept) != len(removed):
+        _atomic_write_json(REMOVED_FILE, {"removed": kept})
+
+
 def _previous_history(name):
-    """Return (seconds, last played) of a game that was removed from the list."""
-    key = name.strip().lower()
-    totals = [a for a in _load_removed()
-              if isinstance(a, dict) and str(a.get('name', '')).strip().lower() == key]
-    sessions = [s for s in load_sessions() if s['name'].strip().lower() == key]
-    # The sessions may lack time recovered from old logs, so the larger one wins
-    seconds = max([sum(s.get('duration_seconds') or 0 for s in sessions)]
-                  + [a.get('total_time_seconds') or 0 for a in totals])
-    dates = [s.get('end') for s in sessions] + [a.get('last_played') for a in totals]
-    return seconds, max((d for d in dates if d), default=None)
+    """
+    Return the counters of a game that is not listed anymore. If the user chose to
+    start from zero, the old hours stay aside in archived_seconds.
+    """
+    key = _name_key(name)
+    removed = next((a for a in _load_removed()
+                    if isinstance(a, dict) and _name_key(a.get('name')) == key), {})
+    sessions = [s for s in load_sessions() if _name_key(s['name']) == key]
+    total = removed.get('total_time_seconds') or 0
+    archived = removed.get('archived_seconds') or 0
+    if not archived:
+        # The sessions may lack time recovered from old logs, so the larger one wins
+        total = max(total, sum(s.get('duration_seconds') or 0 for s in sessions))
+    dates = [s.get('end') for s in sessions] + [removed.get('last_played')]
+    return {
+        "total_time_seconds": total,
+        "archived_seconds": archived,
+        "last_played": max((d for d in dates if d), default=None),
+    }
+
+
+def _new_app(name, path, icon_path, counters=None):
+    app = {"id": str(uuid.uuid4()), "name": name, "path": path, "icon_path": icon_path,
+           "total_time_seconds": 0, "last_played": None}
+    app.update(counters or {})
+    return app
 
 
 def add_app(name, path, icon_path):
@@ -264,41 +297,236 @@ def add_app(name, path, icon_path):
             return existing
 
         apps = load_apps()
-        same_name = [a for a in apps if a['name'].strip().lower() == name.strip().lower()]
-        unlinked = next((a for a in same_name if not a['path'].strip()), None)
+        same_name = [a for a in apps if _name_key(a['name']) == _name_key(name)]
+        unlinked = next((a for a in same_name if not a['path'].strip() and not a.get('emulator')), None)
         if unlinked is not None:
             unlinked['path'] = path
             unlinked['icon_path'] = icon_path or unlinked['icon_path']
             save_apps(apps)
             return unlinked
 
-        seconds, last_played = (0, None) if same_name else _previous_history(name)
-        new_app = {
-            "id": str(uuid.uuid4()),
-            "name": name,
-            "path": path,
-            "icon_path": icon_path,
-            "total_time_seconds": seconds,
-            "last_played": last_played
-        }
+        new_app = _new_app(name, path, icon_path, None if same_name else _previous_history(name))
         apps.append(new_app)
         save_apps(apps)
+        _forget_removed(name)
         return new_app
 
 
-def remove_app(app_id):
+def _start_from_zero(app):
+    app['archived_seconds'] = (app.get('archived_seconds') or 0) + app['total_time_seconds']
+    app['total_time_seconds'] = 0
+
+
+def set_count_from_zero(app_id, from_zero):
+    """Put the hours so far aside, or count them again. The sessions are not touched."""
+    with _storage_lock:
+        apps = load_apps()
+        for app in apps:
+            if app['id'] == app_id:
+                if from_zero:
+                    _start_from_zero(app)
+                else:
+                    app['total_time_seconds'] += app.pop('archived_seconds', None) or 0
+                save_apps(apps)
+
+
+def remove_app(app_id, restart_from_zero=False):
+    """Take a game off the list. Its counters are kept for when it is added again."""
     with _storage_lock:
         apps = load_apps()
         new_apps = [app for app in apps if app.get('id') != app_id]
         if len(new_apps) == len(apps):
             return False
         gone = [app for app in apps if app.get('id') == app_id]
-        names = {a['name'].strip().lower() for a in gone}
+        if restart_from_zero:
+            for app in gone:
+                _start_from_zero(app)
+        names = {_name_key(a['name']) for a in gone}
         kept = [a for a in _load_removed()
                 if isinstance(a, dict) and str(a.get('name', '')).strip().lower() not in names]
         _atomic_write_json(REMOVED_FILE, {"removed": kept + gone})
         save_apps(new_apps)
         return True
+
+
+# ---- Emulators ----
+
+def load_emulators():
+    with _storage_lock:
+        return [
+            e for e in _load_list_safe(EMULATORS_FILE, 'emulators')
+            if isinstance(e, dict) and all(isinstance(e.get(k), str) for k in ('id', 'name', 'kind', 'path'))
+        ]
+
+
+def add_emulator(name, kind, path, icon_path):
+    """Add an emulator. A game that was tracked by this exe keeps its hours."""
+    with _storage_lock:
+        emulators = load_emulators()
+        target = normalize_path(path)
+        existing = next((e for e in emulators if normalize_path(e['path']) == target), None)
+        if existing is not None:
+            return existing
+        emulator = {"id": str(uuid.uuid4()), "name": name, "kind": kind,
+                    "path": path, "icon_path": icon_path}
+        _save_list_safe(EMULATORS_FILE, 'emulators', emulators + [emulator], 'emulators')
+
+        apps = load_apps()
+        for app in apps:
+            if normalize_path(app['path']) == target:
+                app.update(path="", former_path=app['path'], emulator=name, emulator_kind=kind)
+                save_apps(apps)
+        return emulator
+
+
+def remove_emulator(emulator_id):
+    """Stop detecting its games; they stay listed with their hours."""
+    with _storage_lock:
+        emulators = load_emulators()
+        gone = [e for e in emulators if e['id'] == emulator_id]
+        _save_list_safe(EMULATORS_FILE, 'emulators',
+                        [e for e in emulators if e['id'] != emulator_id], 'emulators')
+        paths = {normalize_path(e['path']) for e in gone}
+        apps = load_apps()
+        for app in apps:
+            # A game that was never detected goes back to being tracked by the exe
+            if not app.get('game_keys') and normalize_path(app.get('former_path')) in paths:
+                app['path'] = app.pop('former_path')
+                app.pop('emulator', None)
+                app.pop('emulator_kind', None)
+                save_apps(apps)
+
+
+def history_names():
+    """Names that appear in the sessions or were removed from the list."""
+    names = {}
+    for name in [s['name'] for s in load_sessions()] + [a.get('name') for a in _load_removed()
+                                                        if isinstance(a, dict)]:
+        if name:
+            names.setdefault(_name_key(name), name)
+    return sorted(names.values(), key=str.lower)
+
+
+def _similar_name(name, apps):
+    """An older name that may be this same game, for the user to confirm."""
+    def simple(text):
+        return re.sub(r'[^a-z0-9]', '', text.lower())
+
+    own = simple(name)
+    listed = {_name_key(a['name']): a for a in apps}
+    for other in [a['name'] for a in apps] + history_names():
+        app = listed.get(_name_key(other))
+        if app is not None and (app['path'].strip() or app.get('game_keys')):
+            continue  # a PC game, or another game that was already identified
+        text = simple(other)
+        if min(len(own), len(text)) >= 4 and own != text and (own in text or text in own):
+            return other
+    return None
+
+
+def find_or_create_game(emulator, key, name):
+    """
+    Return (app, created) for a game detected in an emulator. key is None when the
+    game could not be identified; then a new entry is always created.
+    """
+    with _storage_lock:
+        apps = load_apps()
+        full_key = f"{emulator['kind']}:{key}" if key else None
+        keys = [full_key] if full_key else []
+        link = {"emulator": emulator['name'], "emulator_kind": emulator['kind']}
+        if full_key:
+            known = next((a for a in apps if full_key in a.get('game_keys', [])), None)
+            if known is not None:
+                return known, False
+            # It may have been renamed by the user before being removed
+            removed = next((a for a in _load_removed()
+                            if isinstance(a, dict) and full_key in (a.get('game_keys') or [])), None)
+            if removed is not None:
+                name, keys = removed['name'], removed['game_keys']
+
+        def same_name():
+            return next((a for a in apps if _name_key(a['name']) == _name_key(name)), None)
+
+        listed = same_name()
+        if listed is not None and (listed['path'].strip() or not full_key
+                                   or listed.get('emulator_kind', emulator['kind']) != emulator['kind']):
+            name = f"{name} ({emulator['name']})"  # another game, or the PC version
+            listed = same_name()
+        if listed is not None and full_key:
+            listed.setdefault('game_keys', []).append(full_key)
+            listed.update(link)
+            save_apps(apps)
+            return listed, False
+
+        app = _new_app(name, "", emulator.get('icon_path') or "", _previous_history(name))
+        app.update(link, game_keys=keys)
+        if full_key and not app['last_played']:
+            app['maybe_same_as'] = _similar_name(name, apps)
+        apps.append(app)
+        save_apps(apps)
+        _forget_removed(name)
+        return app, True
+
+
+def dismiss_suggestion(app_id):
+    with _storage_lock:
+        apps = load_apps()
+        for app in apps:
+            if app['id'] == app_id and app.pop('maybe_same_as', None):
+                save_apps(apps)
+
+
+def rename_app(app_id, new_name):
+    """
+    Rename a game together with its sessions. If the new name already exists, in the
+    list or only in the history, both become one game and their hours are added.
+    Returns the resulting app, or None if app_id does not exist.
+    """
+    with _storage_lock:
+        new_name = new_name.strip()
+        apps = load_apps()
+        app = next((a for a in apps if a['id'] == app_id), None)
+        if app is None or not new_name:
+            return None
+        old_key = _name_key(app['name'])
+        result = app
+        if _name_key(new_name) != old_key:
+            result = next((a for a in apps if _name_key(a['name']) == _name_key(new_name)), None)
+            if result is None:
+                other = _previous_history(new_name)
+                result = app
+            else:
+                other = app
+                apps.remove(app)
+                new_name = result['name']
+                keys = result.get('game_keys', [])
+                result['game_keys'] = keys + [k for k in app.get('game_keys', []) if k not in keys]
+                for field in ('emulator', 'emulator_kind'):
+                    if app.get(field):
+                        result.setdefault(field, app[field])
+                result['icon_path'] = result['icon_path'] or app['icon_path']
+            result['total_time_seconds'] += other['total_time_seconds']
+            archived = (result.get('archived_seconds') or 0) + (other.get('archived_seconds') or 0)
+            if archived:
+                result['archived_seconds'] = archived
+            result['last_played'] = max(result.get('last_played') or "", other.get('last_played') or "") or None
+        result['name'] = new_name
+        result.pop('maybe_same_as', None)
+
+        sessions = load_sessions()
+        before = [dict(s) for s in sessions]
+        for s in sessions:
+            if _name_key(s['name']) == old_key:
+                s['name'], s['app_id'] = new_name, result['id']
+        if sessions != before:
+            save_sessions(sessions)
+        try:
+            save_apps(apps)
+        except OSError:
+            save_sessions(before)
+            raise
+        _forget_removed(new_name)
+        return result
 
 
 def update_app_path(app_id, path, icon_path=None):

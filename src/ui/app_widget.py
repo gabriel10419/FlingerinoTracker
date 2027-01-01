@@ -1,5 +1,6 @@
+import html
 import os
-from PyQt5.QtWidgets import QWidget, QLabel, QVBoxLayout, QHBoxLayout, QPushButton, QSizePolicy
+from PyQt5.QtWidgets import QMenu, QWidget, QLabel, QVBoxLayout, QHBoxLayout, QPushButton, QSizePolicy
 from PyQt5.QtGui import QPixmap, QFont, QFontMetrics
 from PyQt5.QtCore import Qt, pyqtSignal
 
@@ -9,6 +10,7 @@ class ElidedLabel(QLabel):
 
     def __init__(self, text="", parent=None):
         super().__init__(text, parent)
+        self.setTextFormat(Qt.PlainText)
         self._full_text = text
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.setMinimumWidth(0)
@@ -34,6 +36,9 @@ class AppWidget(QWidget):
     remove_requested = pyqtSignal(str, str)  # (app_id, app_name)
     link_exe_requested = pyqtSignal(str, str)  # (app_id, app_name)
     clicked = pyqtSignal(dict)  # app_data
+    rename_requested = pyqtSignal(str, str)  # (app_id, app_name)
+    from_zero_requested = pyqtSignal(str, bool)  # (app_id, count from zero)
+    suggestion_answered = pyqtSignal(str, str, bool)  # (app_id, other name, is the same game)
 
     def __init__(self, app_data, parent=None):
         super().__init__(parent)
@@ -97,8 +102,27 @@ class AppWidget(QWidget):
         self.time_label.setStyleSheet("color: #aaaaaa;")
         info_layout.addWidget(self.time_label)
 
+        emulator = self.app_data.get('emulator')
+        similar = self.app_data.get('maybe_same_as')
+        if similar:
+            question = QLabel(
+                f'É o mesmo jogo que "{html.escape(similar)}"?&nbsp; '
+                '<a style="color:#4fb3ff" href="yes">Sim, juntar</a> &nbsp; '
+                '<a style="color:#4fb3ff" href="no">Não</a>')
+            question.setTextFormat(Qt.RichText)
+            question.setFont(QFont("Arial", 8))
+            question.setStyleSheet("color: #e5a93c;")
+            question.linkActivated.connect(
+                lambda answer: self.suggestion_answered.emit(self.app_id, similar, answer == "yes"))
+            info_layout.addWidget(question)
+        elif emulator:
+            emulator_label = QLabel(emulator)
+            emulator_label.setTextFormat(Qt.PlainText)
+            emulator_label.setFont(QFont("Arial", 8))
+            emulator_label.setStyleSheet("color: #888888;")
+            info_layout.addWidget(emulator_label)
         # Warning if recovered without linked .exe path
-        if not (self.app_data.get('path') or '').strip():
+        elif not (self.app_data.get('path') or '').strip():
             warn_label = QLabel("Sem .exe vinculado")
             warn_label.setFont(QFont("Arial", 8))
             warn_label.setStyleSheet("color: #e5a93c;")
@@ -112,7 +136,7 @@ class AppWidget(QWidget):
         btn_layout.setAlignment(Qt.AlignVCenter)
         btn_layout.setSpacing(6)
 
-        if not (self.app_data.get('path') or '').strip():
+        if not emulator and not (self.app_data.get('path') or '').strip():
             link_btn = QPushButton("Vincular .exe")
             link_btn.setFixedWidth(96)
             link_btn.setCursor(Qt.PointingHandCursor)
@@ -133,6 +157,32 @@ class AppWidget(QWidget):
                 lambda: self.link_exe_requested.emit(self.app_id, self.app_data['name'])
             )
             btn_layout.addWidget(link_btn)
+
+        options_btn = QPushButton("Opções")
+        options_btn.setFixedWidth(96)
+        options_btn.setCursor(Qt.PointingHandCursor)
+        options_btn.setStyleSheet("""
+            QPushButton { background-color: #3a3a3a; color: #dddddd; border: none;
+                          padding: 5px 12px; border-radius: 5px; font-size: 11px; }
+            QPushButton:hover { background-color: #4f4f4f; color: #ffffff; }
+            QPushButton::menu-indicator { image: none; }
+        """)
+        menu = QMenu(options_btn)
+        menu.setStyleSheet("""
+            QMenu { background-color: #333333; color: #ffffff; border: 1px solid #555555; }
+            QMenu::item { padding: 6px 18px; }
+            QMenu::item:selected { background-color: #007acc; }
+        """)
+        menu.addAction("Renomear ou juntar...").triggered.connect(
+            lambda: self.rename_requested.emit(self.app_id, self.app_data['name']))
+        menu.addAction("Começar a contar do zero").triggered.connect(
+            lambda: self.from_zero_requested.emit(self.app_id, True))
+        if self.app_data.get('archived_seconds'):
+            old = self.format_time(self.app_data['archived_seconds'])
+            menu.addAction(f"Somar de volta as horas antigas ({old})").triggered.connect(
+                lambda: self.from_zero_requested.emit(self.app_id, False))
+        options_btn.setMenu(menu)
+        btn_layout.addWidget(options_btn)
 
         remove_btn = QPushButton("Remover")
         remove_btn.setFixedWidth(96)

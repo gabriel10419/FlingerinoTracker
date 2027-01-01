@@ -12,12 +12,15 @@ from PyQt5.QtGui import QDesktopServices
 from src.ui.app_widget import AppWidget
 from src.ui.recovery_dialog import RecoveryDialog
 from src.ui.calendar_tab import CalendarTab
+from src.ui.emulators_tab import EmulatorsTab
 from src.ui.game_sessions_dialog import GameSessionsDialog
+from src.core.emulators import is_known_emulator
 from src.core.tracker import TrackerThread
 from src.core.discord_rpc import DEFAULT_DISCORD_CLIENT_ID, load_settings, save_settings
 from src.data.storage import (
     BASE_PATH, CACHE_DIR, get_resource_path, load_apps,
-    add_app, find_app_by_path, pop_storage_notices, remove_app, update_app_path
+    add_app, find_app_by_path, pop_storage_notices, remove_app, update_app_path,
+    dismiss_suggestion, history_names, load_emulators, normalize_path, set_count_from_zero
 )
 from src.utils.icons import extract_icon, icon_cache_path
 from src.utils.startup import is_startup_enabled, set_startup_enabled
@@ -134,7 +137,12 @@ class MainWindow(QMainWindow):
         self.setup_list()
         self.tabs.addTab(self.apps_tab, "Apps")
 
-        # Tab 2: Calendar
+        # Tab 2: Emulators
+        self.emulators_tab = EmulatorsTab(self.tracker)
+        self.emulators_tab.changed.connect(self.refresh_list)
+        self.tabs.addTab(self.emulators_tab, "Emuladores")
+
+        # Tab 3: Calendar
         self.calendar_tab = CalendarTab(tracker_ref=self.tracker)
         self.tabs.addTab(self.calendar_tab, "Calendário")
         self.tabs.currentChanged.connect(self.on_tab_changed)
@@ -150,6 +158,7 @@ class MainWindow(QMainWindow):
         # Connect and start tracker
         self.tracker.time_updated.connect(self.on_time_update)
         self.tracker.session_updated.connect(self.on_session_updated)
+        self.tracker.game_detected.connect(self.on_game_detected)
         self.tracker.start()
 
         # Tell the user when a data file had to be restored from a backup
@@ -439,6 +448,9 @@ class MainWindow(QMainWindow):
             widget.remove_requested.connect(self.remove_app_handler)
             widget.link_exe_requested.connect(self.link_exe_handler)
             widget.clicked.connect(self.open_game_sessions)
+            widget.rename_requested.connect(self.rename_handler)
+            widget.from_zero_requested.connect(self.count_from_zero_handler)
+            widget.suggestion_answered.connect(self.suggestion_handler)
             self.list_layout.addWidget(widget)
             self.widgets[app['id']] = widget
 
@@ -454,6 +466,8 @@ class MainWindow(QMainWindow):
                     f"Este executável já está na lista como \"{existing['name']}\"."
                 )
                 return
+            if self._offer_emulators_tab(file_path):
+                return
             default_name = os.path.splitext(os.path.basename(file_path))[0].title()
             name, ok = QInputDialog.getText(
                 self, "App Name", "Enter a name for this app:", text=default_name
@@ -468,19 +482,85 @@ class MainWindow(QMainWindow):
                 self.tracker.reload_apps()
                 self.refresh_list()
 
-    def remove_app_handler(self, app_id, app_name):
+    def _offer_emulators_tab(self, file_path):
+        """Return True if this exe belongs in the emulators tab and must not be added here."""
+        if any(normalize_path(e['path']) == normalize_path(file_path) for e in load_emulators()):
+            QMessageBox.information(
+                self, "É um emulador",
+                "Este executável já está na aba Emuladores. Os jogos dele aparecem aqui sozinhos.")
+            return True
+        if not is_known_emulator(file_path):
+            return False
         reply = QMessageBox.question(
-            self,
-            "Remover app",
-            f"Tem certeza que deseja remover \"{app_name}\" da lista?\n\n"
-            "As sessões continuam no histórico, e as horas voltam se você "
-            "adicionar de novo com o mesmo nome.",
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.No,
-        )
-        if reply == QMessageBox.Yes:
+            self, "É um emulador",
+            "Este executável é um emulador. Adicionar na aba Emuladores, para contar "
+            "cada jogo separadamente?",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+        if reply != QMessageBox.Yes:
+            return False
+        self.tabs.setCurrentWidget(self.emulators_tab)
+        self.emulators_tab.add(file_path)
+        return True
+
+    def on_game_detected(self, name, created):
+        self.refresh_list()
+        if created:
+            self.tray_icon.showMessage(
+                "Novo jogo detectado", f"{name} foi adicionado à lista.",
+                QSystemTrayIcon.Information, 5000)
+
+    def rename_handler(self, app_id, app_name):
+        names = {n.lower(): n for n in history_names() + [a['name'] for a in load_apps()]}
+        names.pop(app_name.strip().lower(), None)
+        new_name, ok = QInputDialog.getItem(
+            self, "Renomear ou juntar",
+            f"Novo nome para \"{app_name}\".\n"
+            "Para juntar com outro jogo, escolha o nome dele na lista:",
+            [app_name] + sorted(names.values(), key=str.lower), 0, True)
+        new_name = new_name.strip()
+        if not ok or not new_name or new_name == app_name:
+            return
+        existing = names.get(new_name.lower())
+        if existing:
+            reply = QMessageBox.question(
+                self, "Juntar jogos",
+                f"Juntar \"{app_name}\" com \"{existing}\"?\n\n"
+                "As horas e as sessões dos dois serão somadas. Não dá para separar depois.",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if reply != QMessageBox.Yes:
+                return
+        self._rename(app_id, existing or new_name)
+
+    def _rename(self, app_id, new_name):
+        self.tracker.rename_game(app_id, new_name)
+        self.refresh_list()
+        self.calendar_tab.refresh_data()
+
+    def suggestion_handler(self, app_id, other_name, same):
+        if same:
+            self._rename(app_id, other_name)
+        else:
+            dismiss_suggestion(app_id)
+            self.tracker.reload_apps()
+            self.refresh_list()
+
+    def count_from_zero_handler(self, app_id, from_zero):
+        self.tracker.flush_now()
+        set_count_from_zero(app_id, from_zero)
+        self.tracker.reload_apps()
+        self.refresh_list()
+
+    def remove_app_handler(self, app_id, app_name):
+        box = QMessageBox(
+            QMessageBox.Question, "Remover app",
+            f"Remover \"{app_name}\" da lista?\n\nAs sessões continuam no histórico e no Calendário.",
+            QMessageBox.Yes | QMessageBox.No, self)
+        box.setDefaultButton(QMessageBox.No)
+        from_zero = QCheckBox("Se este jogo voltar à lista, começar a contar do zero")
+        box.setCheckBox(from_zero)
+        if box.exec_() == QMessageBox.Yes:
             self.tracker.flush_now()
-            remove_app(app_id)
+            remove_app(app_id, restart_from_zero=from_zero.isChecked())
             self.tracker.reload_apps()
             self.refresh_list()
 
@@ -496,6 +576,8 @@ class MainWindow(QMainWindow):
                     f"Este executável já está vinculado a \"{existing['name']}\". "
                     "Remova esse item antes, senão os dois contariam o mesmo tempo."
                 )
+                return
+            if self._offer_emulators_tab(file_path):
                 return
             self.tracker.flush_now()
             os.makedirs(CACHE_DIR, exist_ok=True)

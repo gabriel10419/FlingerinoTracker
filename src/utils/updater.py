@@ -3,7 +3,7 @@ import json
 import re
 import urllib.request
 
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.3.0"
 
 # Configure with "owner/repo" once the GitHub repository is created.
 # Example: GITHUB_REPO = "gabriel/FlingerinoTracker"
