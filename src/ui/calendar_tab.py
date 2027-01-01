@@ -7,7 +7,7 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtCore import Qt, QThread, pyqtSignal, QRectF
 from PyQt5.QtGui import QPainter, QColor, QPen, QFont
 from src.data.storage import (
-    LOG_FILE, game_titles, load_sessions, merge_active_sessions, split_session_by_day,
+    LOG_FILE, game_titles, load_apps, load_sessions, merge_active_sessions, split_session_by_day,
     upsert_sessions_bulk
 )
 from src.core.log_recovery import ScanCancelled, extract_sessions_from_log
@@ -336,9 +336,12 @@ class CalendarTab(QWidget):
         self.day_slices = {}
         self.day_totals = {}
         titles = game_titles()
+        ignored = {a['id'] for a in load_apps() if a.get('ignored')}
         games = {}  # id, or name of a game that is only in the history -> title
 
         for s in sessions:
+            if s.get("app_id") in ignored:
+                continue
             game = s["app_id"] if s.get("app_id") in titles else s["name"]
             games[game] = titles.get(game, s["name"])
             for sl in split_session_by_day(s):

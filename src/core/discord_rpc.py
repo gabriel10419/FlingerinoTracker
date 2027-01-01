@@ -15,6 +15,7 @@ DEFAULT_SETTINGS = {
     "discord_rpc_enabled": True,
     "discord_client_id": DEFAULT_DISCORD_CLIENT_ID,
     "discord_default_image": "",
+    "steam_enabled": False,
 }
 
 

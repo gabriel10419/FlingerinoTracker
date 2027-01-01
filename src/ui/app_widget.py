@@ -4,6 +4,39 @@ from PyQt5.QtGui import QPixmap, QFont, QFontMetrics
 from PyQt5.QtCore import Qt, pyqtSignal
 from src.data.storage import display_name
 
+SCROLL_AREA_STYLE = """
+    QScrollArea { border: none; background-color: transparent; }
+    QWidget { background-color: transparent; }
+    QScrollBar:vertical {
+        border: none;
+        background: #222222;
+        width: 8px;
+        margin: 0px;
+        border-radius: 4px;
+    }
+    QScrollBar::handle:vertical {
+        background: #555555;
+        min-height: 24px;
+        border-radius: 4px;
+    }
+    QScrollBar::handle:vertical:hover {
+        background: #777777;
+    }
+    QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+        height: 0px;
+        border: none;
+        background: none;
+    }
+    QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
+        background: none;
+    }
+    QScrollBar:horizontal {
+        height: 0px;
+        border: none;
+        background: none;
+    }
+"""
+
 
 class ElidedLabel(QLabel):
     """Single-line label that truncates with '...' instead of overflowing the card."""
@@ -41,6 +74,7 @@ class AppWidget(QWidget):
     label_requested = pyqtSignal(str)  # app_id
     separate_requested = pyqtSignal(str)  # app_id
     activate_requested = pyqtSignal(str)  # app_id
+    ignore_requested = pyqtSignal(str)  # app_id
     from_zero_requested = pyqtSignal(str, bool)  # (app_id, count from zero)
     suggestion_answered = pyqtSignal(str, str, bool)  # (app_id, other name, is the same game)
 
@@ -204,6 +238,8 @@ class AppWidget(QWidget):
             old = self.format_time(self.app_data['archived_seconds'])
             menu.addAction(f"Somar de volta as horas antigas ({old})").triggered.connect(
                 lambda: self.from_zero_requested.emit(self.app_id, False))
+        menu.addAction("Ignorar (esconder)...").triggered.connect(
+            lambda: self.ignore_requested.emit(self.app_id))
         options_btn.setMenu(menu)
         btn_layout.addWidget(options_btn)
 

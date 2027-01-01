@@ -9,11 +9,12 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtGui import QIcon
 from PyQt5.QtCore import Qt, QThread, QTimer, QUrl, pyqtSignal
 from PyQt5.QtGui import QDesktopServices
-from src.ui.app_widget import AppWidget
+from src.ui.app_widget import SCROLL_AREA_STYLE, AppWidget
 from src.ui.recovery_dialog import RecoveryDialog
 from src.ui.calendar_tab import CalendarTab
-from src.ui.emulators_tab import EmulatorsTab
+from src.ui.detection_tab import DetectionTab
 from src.ui.game_sessions_dialog import GameSessionsDialog
+from src.core import steam
 from src.core.emulators import is_known_emulator
 from src.core.tracker import TrackerThread
 from src.core.discord_rpc import DEFAULT_DISCORD_CLIENT_ID, load_settings, save_settings
@@ -21,7 +22,7 @@ from src.data.storage import (
     BASE_PATH, CACHE_DIR, get_resource_path, load_apps,
     add_app, find_app_by_path, pop_storage_notices, remove_app, update_app_path,
     dismiss_suggestion, display_name, load_emulators, normalize_path, other_games, set_active,
-    set_count_from_zero, set_label, start_separate
+    set_count_from_zero, set_ignored, set_label, start_separate
 )
 from src.utils.icons import extract_icon, icon_cache_path
 from src.utils.startup import is_startup_enabled, set_startup_enabled
@@ -138,10 +139,10 @@ class MainWindow(QMainWindow):
         self.setup_list()
         self.tabs.addTab(self.apps_tab, "Apps")
 
-        # Tab 2: Emulators
-        self.emulators_tab = EmulatorsTab(self.tracker)
-        self.emulators_tab.changed.connect(self.refresh_list)
-        self.tabs.addTab(self.emulators_tab, "Emuladores")
+        # Tab 2: Steam, emulators and ignored games
+        self.detection_tab = DetectionTab(self.tracker)
+        self.detection_tab.changed.connect(self._refresh_games)
+        self.tabs.addTab(self.detection_tab, "Detecção")
 
         # Tab 3: Calendar
         self.calendar_tab = CalendarTab(tracker_ref=self.tracker)
@@ -235,38 +236,7 @@ class MainWindow(QMainWindow):
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.scroll.setStyleSheet("""
-            QScrollArea { border: none; background-color: transparent; }
-            QWidget { background-color: transparent; }
-            QScrollBar:vertical {
-                border: none;
-                background: #222222;
-                width: 8px;
-                margin: 0px;
-                border-radius: 4px;
-            }
-            QScrollBar::handle:vertical {
-                background: #555555;
-                min-height: 24px;
-                border-radius: 4px;
-            }
-            QScrollBar::handle:vertical:hover {
-                background: #777777;
-            }
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
-                height: 0px;
-                border: none;
-                background: none;
-            }
-            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
-                background: none;
-            }
-            QScrollBar:horizontal {
-                height: 0px;
-                border: none;
-                background: none;
-            }
-        """)
+        self.scroll.setStyleSheet(SCROLL_AREA_STYLE)
 
         self.list_container = QWidget()
         self.list_layout = QVBoxLayout(self.list_container)
@@ -367,6 +337,8 @@ class MainWindow(QMainWindow):
     def on_tab_changed(self, index):
         if self.tabs.widget(index) is self.calendar_tab:
             self.calendar_tab.refresh_data()
+        elif self.tabs.widget(index) is self.detection_tab:
+            self.detection_tab.refresh()
 
     def on_session_updated(self):
         if self.tabs.currentWidget() is self.calendar_tab:
@@ -443,8 +415,9 @@ class MainWindow(QMainWindow):
                 widget.deleteLater()
         self.widgets = {}
 
-        apps = load_apps()
-        for app in apps:
+        for app in load_apps():
+            if app.get('ignored'):
+                continue
             widget = AppWidget(app)
             widget.remove_requested.connect(self.remove_app_handler)
             widget.link_exe_requested.connect(self.link_exe_handler)
@@ -454,6 +427,7 @@ class MainWindow(QMainWindow):
             widget.label_requested.connect(self.label_handler)
             widget.separate_requested.connect(self.separate_handler)
             widget.activate_requested.connect(self.activate_handler)
+            widget.ignore_requested.connect(self.ignore_handler)
             widget.from_zero_requested.connect(self.count_from_zero_handler)
             widget.suggestion_answered.connect(self.suggestion_handler)
             self.list_layout.addWidget(widget)
@@ -469,9 +443,10 @@ class MainWindow(QMainWindow):
                 QMessageBox.information(
                     self, "App já adicionado",
                     f"Este executável já está na lista como \"{existing['name']}\"."
+                    + (" Ele está em Detecção > Ignorados." if existing.get('ignored') else "")
                 )
                 return
-            if self._offer_emulators_tab(file_path):
+            if self._offer_emulators_tab(file_path) or self._is_listed_steam_game(file_path):
                 return
             default_name = os.path.splitext(os.path.basename(file_path))[0].title()
             name, ok = QInputDialog.getText(
@@ -492,23 +467,51 @@ class MainWindow(QMainWindow):
         if any(normalize_path(e['path']) == normalize_path(file_path) for e in load_emulators()):
             QMessageBox.information(
                 self, "É um emulador",
-                "Este executável já está na aba Emuladores. Os jogos dele aparecem aqui sozinhos.")
+                "Este executável já está na aba Detecção. Os jogos dele aparecem aqui sozinhos.")
             return True
         if not is_known_emulator(file_path):
             return False
         reply = QMessageBox.question(
             self, "É um emulador",
-            "Este executável é um emulador. Adicionar na aba Emuladores, para contar "
+            "Este executável é um emulador. Adicionar na aba Detecção, para contar "
             "cada jogo separadamente?",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
         if reply != QMessageBox.Yes:
             return False
-        self.tabs.setCurrentWidget(self.emulators_tab)
-        self.emulators_tab.add(file_path)
+        self.tabs.setCurrentWidget(self.detection_tab)
+        self.detection_tab.add_emulator(file_path)
         return True
+
+    def _is_listed_steam_game(self, file_path):
+        """Tell the user when Steam detection already counts the game of this exe."""
+        steam_id = steam.app_id_of_exe(file_path)
+        key = f"steam:{steam.game_key(steam_id)}"
+        app = next((a for a in load_apps() if key in a.get('game_keys', [])), None) if steam_id else None
+        if app is None or not load_settings().get("steam_enabled"):
+            return False
+        QMessageBox.information(
+            self, "App já adicionado",
+            f"Este jogo já está na lista como \"{display_name(app)}\", detectado pela Steam."
+            + (" Ele está em Detecção > Ignorados." if app.get('ignored') else ""))
+        return True
+
+    def ignore_handler(self, app_id):
+        app = next((a for a in load_apps() if a['id'] == app_id), None)
+        if app is None:
+            return
+        reply = QMessageBox.question(
+            self, "Ignorar jogo",
+            f"Esconder \"{display_name(app)}\" da lista e do Calendário?\n\nAs horas e as sessões continuam "
+            "sendo contadas. Para mostrar de novo, use Detecção > Ignorados.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+        if reply == QMessageBox.Yes:
+            self.tracker.flush_now()
+            set_ignored(app_id, True)
+            self._refresh_games()
 
     def on_game_detected(self, name, created):
         self.refresh_list()
+        self.detection_tab.refresh()
         if created:
             self.tray_icon.showMessage(
                 "Novo jogo detectado", f"{name} foi adicionado à lista.",
@@ -575,6 +578,7 @@ class MainWindow(QMainWindow):
     def _refresh_games(self):
         self.tracker.reload_apps()
         self.refresh_list()
+        self.detection_tab.refresh()
         self.calendar_tab.refresh_data()
 
     def label_handler(self, app_id):

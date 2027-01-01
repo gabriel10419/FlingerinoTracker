@@ -6,9 +6,10 @@ import threading
 from datetime import datetime
 from PyQt5.QtCore import QThread, pyqtSignal
 from src.data.storage import (
-    LOG_FILE, load_apps, apply_time_deltas, display_name, find_or_create_game, join_app,
+    CACHE_DIR, LOG_FILE, load_apps, apply_time_deltas, display_name, find_or_create_game, join_app,
     load_emulators, normalize_path, record_session, rename_app
 )
+from src.core import steam
 from src.core.emulators import NO_GAME, UNKNOWN, EmulatorWatcher, Game, window_titles
 from src.core.discord_rpc import DiscordRPCWorker, load_settings
 from src.core.log_recovery import format_session_log
@@ -18,6 +19,17 @@ FLUSH_INTERVAL_SECONDS = 15
 MAX_TICK_GAP_SECONDS = 10
 # Running sessions are written to the log this often, for "Recuperar do Log"
 LOG_CHECKPOINT_SECONDS = 300
+STEAM_SCAN_SECONDS = 5
+
+
+class SteamGame:
+    """A running Steam app. Has the same fields as EmulatorWatcher."""
+    kind = 'steam'
+
+    def __init__(self, app):
+        self.app = app  # SteamApp, or None if Steam does not know it
+        self.current = Game(steam.game_key(app.app_id), app.name) if app else UNKNOWN
+        self.app_id = None
 
 
 def setup_logging():
@@ -86,6 +98,10 @@ class TrackerThread(QThread):
         self._io_lock = threading.RLock()
         self.emulators = []
         self._watchers = {}            # (pid, start time) -> (emulator_id, EmulatorWatcher)
+        self.steam_enabled = False
+        self._steam_open = False
+        self._steam_games = {}         # Steam id -> SteamGame
+        self._steam_scan = None        # (time, RunningAppID) of the last complete reading
         self._pending_deltas = {}      # app_id -> seconds not yet flushed
         self._pending_last_played = {} # app_id -> last timestamp str
         self._display_totals = {}      # app_id -> current total incl. pending
@@ -130,12 +146,28 @@ class TrackerThread(QThread):
     def get_emulator_status(self):
         """Return {emulator_id: (titles, current game name or state)} for open emulators."""
         with self._lock:
-            names = {a['id']: display_name(a) for a in self.apps}
+            names = self._titles()
             return {
-                emulator_id: (list(w.titles), names.get(w.app_id, w.current if w.current in (
-                    NO_GAME, UNKNOWN) else w.current.name))
+                emulator_id: (list(w.titles), self._game_title(w, names))
                 for emulator_id, w in self._watchers.values()
             }
+
+    @staticmethod
+    def _game_title(game, names):
+        if not isinstance(game.current, Game):
+            return names.get(game.app_id, game.current)
+        return names.get(game.app_id, game.current.name)
+
+    def _titles(self):
+        return {a['id']: display_name(a) + (" (ignorado)" if a.get('ignored') else "") for a in self.apps}
+
+    def get_steam_status(self):
+        """Return None while Steam is closed or not being watched, or the names of its open games."""
+        with self._lock:
+            if not self._steam_open:
+                return None
+            names = self._titles()
+            return [self._game_title(g, names) for g in self._steam_games.values() if g.app]
 
     def rename_game(self, app_id, new_name):
         """Rename a game, including the session that is running now."""
@@ -251,20 +283,23 @@ class TrackerThread(QThread):
         try:
             loaded = load_apps()
             emulators = load_emulators()
+            steam_enabled = bool(load_settings().get("steam_enabled"))
         except Exception:
             self.reload_apps()  # try again on the next tick
             raise
         with self._lock:
             self.apps = loaded
             self.emulators = emulators
+            self.steam_enabled = steam_enabled
             valid_ids = {a['id'] for a in loaded}
             counting = {a['id'] for a in loaded if not a.get('paused')}
-            for _, watcher in self._watchers.values():
+            for game in [w for _, w in self._watchers.values()] + list(self._steam_games.values()):
+                if game.app_id is None or game.app_id in counting or not isinstance(game.current, Game):
+                    continue
                 # The user may have chosen another item to count the running game
-                if watcher.app_id and watcher.app_id not in counting and isinstance(watcher.current, Game):
-                    key = f"{watcher.kind}:{watcher.current.key}"
-                    watcher.app_id = next((a['id'] for a in loaded if a['id'] in counting
-                                           and key in a.get('game_keys', [])), watcher.app_id)
+                key = f"{game.kind}:{game.current.key}"
+                game.app_id = next((a['id'] for a in loaded if a['id'] in counting
+                                    and key in a.get('game_keys', [])), game.app_id)
             # Keep cached totals in sync with disk + any pending buffered seconds
             self._display_totals = {
                 a['id']: a['total_time_seconds'] + self._pending_deltas.get(a['id'], 0)
@@ -337,14 +372,62 @@ class TrackerThread(QThread):
                         emulator, None, f"Jogo desconhecido {started:%d/%m/%Y %H:%M:%S}")
                 else:
                     app, created = find_or_create_game(emulator, *watcher.current)
-                watcher.app_id = app['id']
-                self.reload_apps()
-                self._reload_if_needed()
-                self.game_detected.emit(display_name(app), created)
+                self._identified(watcher, app, created)
             running[watcher.app_id] = changed or (now_dt, 0)
             paths[watcher.app_id] = emulator['path']
         used = {id(p) for _, p in found}
         return running, paths, [p for p in processes if id(p) not in used]
+
+    def _identified(self, game, app, created):
+        """Link a running game to its entry."""
+        game.app_id = app['id']
+        self.reload_apps()
+        self._reload_if_needed()
+        self.game_detected.emit(display_name(app), created and not app.get('ignored'))
+
+    def _running_steam_ids(self):
+        now = time.monotonic()
+        current = steam.current_app_id()
+        if self._steam_scan is None or self._steam_scan[1] != current or (
+                now - self._steam_scan[0] >= STEAM_SCAN_SECONDS):
+            self._steam_scan = (now, current, steam.running_app_ids())
+        return self._steam_scan[2]
+
+    def _watch_steam(self, processes, emulator_processes, now_dt):
+        """Like _watch_emulators, for the games that Steam says are running."""
+        self._steam_open = self.steam_enabled and any(
+            p['name'].lower() == 'steam.exe' for p in processes)
+        ids = self._running_steam_ids() if self._steam_open else set()
+        with self._lock:
+            self._steam_games = {i: g for i, g in self._steam_games.items() if i in ids}
+        running, paths = {}, {}
+        for steam_id in sorted(ids):
+            if steam_id not in self._steam_games:
+                app = steam.find_app(steam_id)
+                logging.info("Steam app %s: %s", steam_id, app)
+                with self._lock:
+                    self._steam_games[steam_id] = SteamGame(app)
+            game = self._steam_games[steam_id]
+            if game.app is None:
+                continue
+            folder = normalize_path(game.app.install_dir)
+            if folder:
+                def inside(items):
+                    return [p for p in items if normalize_path(p['exe']).startswith(folder + os.sep)]
+                # Already counted: an emulator opened by Steam, or a game added by its exe
+                if inside(emulator_processes) or find_running_app_ids(self.apps, inside(processes)):
+                    continue
+            if game.app_id is None:
+                icon = os.path.join(CACHE_DIR, f"steam-{steam_id}.png")
+                if not os.path.exists(icon) and not steam.save_icon(game.app, icon):
+                    icon = ""
+                app, created = find_or_create_game(
+                    {"name": "Steam", "kind": "steam", "icon_path": icon}, *game.current,
+                    install_dir=game.app.install_dir, ignore=not game.app.is_game)
+                self._identified(game, app, created)
+            running[game.app_id] = (now_dt, 0)
+            paths[game.app_id] = f"steam://rungameid/{steam_id}"
+        return running, paths
 
     def _tick(self, now_mono, now_dt):
         processes = self._list_processes()
@@ -356,7 +439,13 @@ class TrackerThread(QThread):
         elapsed = self._advance_clock(now_mono, now_dt)
         now_str = now_dt.strftime('%Y-%m-%d %H:%M:%S')
 
+        every_process = processes
         games, game_paths, processes = self._watch_emulators(processes, elapsed, now_dt)
+        others = {id(p) for p in processes}
+        steam_games, steam_paths = self._watch_steam(
+            processes, [p for p in every_process if id(p) not in others], now_dt)
+        games.update(steam_games)
+        game_paths.update(steam_paths)
         with self._lock:
             apps_snapshot = list(self.apps)
         active_now_ids = find_running_app_ids(apps_snapshot, processes) | set(games)
@@ -417,7 +506,7 @@ class TrackerThread(QThread):
 
     def _update_discord(self, apps, active_ids):
         """Show the first active tracked app in Discord Rich Presence."""
-        app = next((a for a in apps if a['id'] in active_ids), None)
+        app = next((a for a in apps if a['id'] in active_ids and not a.get('ignored')), None)
         if app is None:
             self.discord_rpc.clear()
             return

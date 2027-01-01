@@ -327,6 +327,16 @@ def set_label(app_id, label):
                 save_apps(apps)
 
 
+def set_ignored(app_id, ignored):
+    """Hide a game from the list and the calendar, or show it again. It is counted anyway."""
+    with _storage_lock:
+        apps = load_apps()
+        for app in apps:
+            if app['id'] == app_id:
+                app['ignored'] = bool(ignored)
+                save_apps(apps)
+
+
 def start_separate(app_id, label):
     """Create another item for the same game, which counts the time from now on."""
     with _storage_lock:
@@ -510,7 +520,8 @@ def other_games(app_id):
     """
     with _storage_lock:
         listed, removed = load_apps(), _load_removed()
-        found = [{"target": a['id'], "name": a['name'], "title": display_name(a),
+        found = [{"target": a['id'], "name": a['name'],
+                  "title": display_name(a) + (" (ignorado)" if a.get('ignored') else ""),
                   "seconds": a['total_time_seconds'] + (a.get('archived_seconds') or 0)}
                  for a in listed + removed if a['id'] != app_id]
         known = {a['id'] for a in listed + removed}
@@ -546,10 +557,12 @@ def _similar_name(name, apps):
     return None
 
 
-def find_or_create_game(emulator, key, name):
+def find_or_create_game(emulator, key, name, install_dir="", ignore=False):
     """
-    Return (app, created) for a game detected in an emulator. key is None when the
-    game could not be identified; then a new entry is always created.
+    Return (app, created) for a game detected in an emulator, or in Steam, which is
+    handled as one. key is None when the game could not be identified; then a new entry
+    is always created. install_dir finds a game that was added by its exe. ignore creates
+    the entry as an ignored one.
     """
     with _storage_lock:
         apps = load_apps()
@@ -561,6 +574,14 @@ def find_or_create_game(emulator, key, name):
             known = [a for a in apps if full_key in a.get('game_keys', [])]
             if known:
                 return next((a for a in known if not a.get('paused')), known[0]), False
+            folder = normalize_path(install_dir)
+            inside = [a for a in apps if folder and normalize_path(a['path']).startswith(folder + os.sep)]
+            if inside:
+                for app in inside:
+                    if app is inside[0] or _share_source(app, inside[0]):
+                        app['game_keys'] = app.get('game_keys', []) + [full_key]
+                save_apps(apps)
+                return next((a for a in inside if not a.get('paused')), inside[0]), False
             # It may have been renamed by the user before being removed
             removed = next((a for a in reversed(_load_removed())
                             if full_key in a.get('game_keys', [])), None)
@@ -591,7 +612,9 @@ def find_or_create_game(emulator, key, name):
 
         app = _returning_app(name, "", emulator.get('icon_path') or "")
         app.update(link, game_keys=keys)
-        if full_key and not app['last_played']:
+        if ignore:
+            app['ignored'] = True
+        elif full_key and not app['last_played']:
             app['maybe_same_as'] = _similar_name(name, apps)
         return _add_game(apps, app), True
 
@@ -721,6 +744,8 @@ def join_app(app_id, target):
         if active:
             _make_active(apps, result)
         _ensure_active(apps)
+        if not app.get('ignored'):
+            result.pop('ignored', None)  # a visible game does not disappear when it is joined
         _save_with_sessions(apps, result, {result['id'], other['id']})
         _forget_removed(other['id'])
         return result
@@ -834,13 +859,16 @@ def upsert_recovered_app(name, total_time_seconds, last_played=None, path="", ic
         created = app is None
         if created:
             app = _returning_app(name, "", "", found[0] if found else None)
+            for field in ('emulator', 'emulator_kind', 'game_keys', 'former_path'):
+                if found and found[0].get(field):
+                    app[field] = found[0][field]
             apps.append(app)
         counted = app['total_time_seconds'] + (app.get('archived_seconds') or 0)
         app['total_time_seconds'] += max(0, total_time_seconds - counted)
         if last_played and (not app.get('last_played') or last_played > app['last_played']):
             app['last_played'] = last_played
         app['icon_path'] = app['icon_path'] or icon_path
-        if not app['path'] and path and not app.get('emulator'):
+        if not app['path'] and path.lower().endswith('.exe') and not app.get('emulator'):
             app['path'] = unused_path(apps, path)
         save_apps(apps)
         _forget_removed(app['id'])

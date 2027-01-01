@@ -18,7 +18,7 @@ _home = tempfile.TemporaryDirectory(prefix="flingerino-tests-", ignore_cleanup_e
 os.environ['FLINGERINO_HOME'] = _home.name
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from src.core import discord_rpc, emulators, log_recovery, tracker as tracker_mod
+from src.core import discord_rpc, emulators, log_recovery, steam, tracker as tracker_mod
 from src.data import migration, storage
 from src.utils import startup, updater
 
@@ -593,6 +593,186 @@ class SameNameTest(EmulatorTest):
         self.assertEqual([s["app_id"] for s in storage.load_sessions()], [a["id"], a["id"], b["id"], "lost"])
         self.assertEqual(storage.add_app("gone", "C:/b.exe", "")["id"], b["id"])
         self.assertEqual(self.seconds()["gone"], (60, 60))
+
+
+class SteamTest(BaseTest):
+    DIR = "D:/Steam/steamapps/common/Volley"
+    EXE = "D:/Steam/steamapps/common/Volley/game.exe"
+
+    def setUp(self):
+        super().setUp()
+        self.now = 1000.0
+        self.running = set()
+        self.exes = ["C:/Steam/steam.exe"]
+        self.games = {
+            1: steam.SteamApp(1, "just volleyball", True, self.DIR, ""),
+            2: steam.SteamApp(2, "Blender", False, "D:/Steam/steamapps/common/Blender", ""),
+        }
+        for target, name, value in (
+                (steam, 'running_app_ids', lambda: set(self.running)),
+                (steam, 'current_app_id', lambda: max(self.running, default=0)),
+                (steam, 'find_app', lambda i: self.games.get(i)),
+                (tracker_mod, 'STEAM_SCAN_SECONDS', 0), (tracker_mod, 'setup_logging', lambda: None)):
+            patcher = mock.patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.tracker = tracker_mod.TrackerThread()
+        self.tracker._list_processes = lambda: [
+            {'name': os.path.basename(e), 'exe': e, 'pid': i, 'started': 1.0} for i, e in enumerate(self.exes)]
+        self.detected = []
+        self.tracker.game_detected.connect(lambda name, created: self.detected.append((name, created)))
+        self.enable(True)
+
+    def enable(self, value):
+        discord_rpc.save_settings({"discord_rpc_enabled": False, "steam_enabled": value})
+        self.tracker.reload_apps()
+
+    def play(self, seconds, *ids):
+        self.running = set(ids)
+        for _ in range(seconds):
+            self.tracker._tick(self.now, NOON + timedelta(seconds=self.now - 1000))
+            self.now += 1
+
+    def seconds(self):
+        self.tracker.flush_now()
+        sums = {}
+        for s in storage.load_sessions():
+            sums[s["app_id"]] = sums.get(s["app_id"], 0) + s["duration_seconds"]
+        return {a["name"]: (a["total_time_seconds"], sums.get(a["id"], 0)) for a in storage.load_apps()}
+
+    def test_games_are_counted_only_when_enabled(self):
+        self.enable(False)
+        self.play(20, 1)
+        self.assertEqual(self.seconds(), {})
+        self.assertIsNone(self.tracker.get_steam_status())
+        self.enable(True)
+        self.play(31, 1)
+        self.assertEqual(self.tracker.get_steam_status(), ["just volleyball"])
+        self.play(10)
+        self.play(11, 1)
+        self.assertEqual(self.seconds(), {"just volleyball": (40, 40)})
+        self.assertEqual(self.detected, [("just volleyball", True), ("just volleyball", False)])
+        self.exes = []  # Steam was closed, or crashed leaving its marks behind
+        self.play(20, 1)
+        self.assertEqual(self.seconds(), {"just volleyball": (40, 40)})
+
+    def test_game_added_by_exe_is_not_counted_twice(self):
+        app = storage.add_app("Volley", self.EXE, "")
+        self.exes.append(self.EXE)
+        self.play(31, 1)
+        self.assertEqual(self.seconds(), {"Volley": (30, 30)})
+        self.exes = [self.exes[0], "D:/Steam/steamapps/common/Volley/other.exe"]  # e.g. a launcher
+        self.play(11, 1)
+        self.assertEqual(self.seconds(), {"Volley": (41, 41)})  # the session goes on
+        self.assertEqual(storage.load_apps()[0]["id"], app["id"])
+
+    def test_history_with_the_same_name_comes_back(self):
+        storage.save_sessions([session(NOON - timedelta(days=3), NOON - timedelta(days=2), 97, name="just volleyball")])
+        self.play(11, 1)
+        self.assertEqual(self.seconds(), {"just volleyball": (107, 107)})
+
+    def test_programs_are_ignored_but_counted(self):
+        self.play(31, 1, 2)
+        self.assertEqual(self.seconds(), {"just volleyball": (30, 30), "Blender": (30, 30)})
+        ignored = {a["name"]: bool(a.get("ignored")) for a in storage.load_apps()}
+        self.assertEqual(ignored, {"just volleyball": False, "Blender": True})
+        self.assertEqual(sorted(self.detected), [("Blender", False), ("just volleyball", True)])
+        self.assertEqual(self.tracker.get_steam_status(), ["just volleyball", "Blender (ignorado)"])
+
+    def test_ignoring_while_running_keeps_counting(self):
+        self.play(11, 1)
+        app_id = storage.load_apps()[0]["id"]
+        for value in (True, False):
+            self.tracker.flush_now()
+            storage.set_ignored(app_id, value)
+            self.tracker.reload_apps()
+            self.play(10, 1)
+        self.assertEqual(self.seconds(), {"just volleyball": (30, 30)})
+        self.assertEqual(len(storage.load_sessions()), 1)
+
+    def test_ignored_game_is_not_shown_on_discord(self):
+        with mock.patch.object(self.tracker.discord_rpc, 'update_activity') as shown:
+            self.play(5, 2)
+            shown.assert_not_called()
+            self.play(5, 1, 2)
+            self.assertEqual({c.kwargs["app_name"] for c in shown.call_args_list}, {"just volleyball"})
+
+    def test_unknown_ids_and_emulators_are_left_out(self):
+        self.play(10, 99)
+        storage.add_emulator("RetroArch", "retroarch", self.EXE, "")
+        self.exes.append(self.EXE)
+        self.tracker.reload_apps()
+        with mock.patch.object(tracker_mod, 'window_titles', lambda pids: {}):
+            self.play(10, 1)
+        self.assertEqual(self.seconds(), {})
+
+    def test_joining_with_an_ignored_game_keeps_it_visible(self):
+        self.play(11, 2)
+        blender = storage.load_apps()[0]["id"]
+        app = storage.add_app("Mine", "C:/mine.exe", "")
+        storage.join_app(app["id"], blender)
+        self.assertEqual([(a["name"], bool(a.get("ignored"))) for a in storage.load_apps()], [("Blender", False)])
+
+
+class SteamFilesTest(unittest.TestCase):
+    """Small copies of the files that Steam writes."""
+    KEYS = ("appinfo", "common", "name", "type")
+
+    def info(self, name, kind):
+        def key(i):
+            return struct.pack('<I', i)
+        text = (b'\x01' + key(2) + name.encode() + b'\0' + b'\x01' + key(3) + kind.encode() + b'\0')
+        return b'\0' + key(0) + b'\0' + key(1) + text + b'\x08\x08\x08'
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.steam = folder.name
+        patcher = mock.patch.object(steam, 'steam_path', lambda: self.steam)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def write(self, path, data):
+        path = os.path.join(self.steam, path)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'wb') as f:
+            f.write(data)
+        return path
+
+    def bucket(self, apps):
+        names = b''.join(k.encode() + b'\0' for k in self.KEYS)
+        index, blob = b'', b''
+        for app_id, (name, kind, extra) in apps.items():
+            data = bytes(20) + self.info(name, kind)
+            index += struct.pack('<3I', app_id, len(blob), len(data)) + b'\x07' * (68 + extra)
+            blob += data
+        return struct.pack('<9I', 0x0756442A, 1, 0, 256, len(apps), len(index), len(self.KEYS),
+                           len(names), len(blob)) + bytes(8) + index + names + blob
+
+    def test_types_and_manifests(self):
+        self.write('appcache/appinfo/appinfo_00.vdf', b'broken')
+        self.write('appcache/appinfo/appinfo_01.vdf', self.bucket({
+            5: ("Game (Disc 1)", "game", 0), 6: ("Editor", "Application", 2), 7: ("Show", "Demo", 0)}))
+        manifest = '"AppState" { "appid" "8" "name" "Only \\"Installed\\"" "installdir" "Some Dir" }'
+        path = self.write('steamapps/appmanifest_8.acf', manifest.encode())
+        found = {i: steam.find_app(i) for i in (5, 6, 7, 8, 9)}
+        self.assertEqual({i: a and (a.name, a.is_game) for i, a in found.items()}, {
+            5: ("Game", True), 6: ("Editor", False), 7: ("Show", True), 8: ('Only "Installed"', True), 9: None})
+        exe = os.path.join(os.path.dirname(path), 'common', 'some dir', 'bin', 'a.exe')
+        self.assertEqual(os.path.normcase(found[8].install_dir), os.path.normcase(exe[:-len('/bin/a.exe')]))
+        self.assertEqual(steam.app_id_of_exe(exe), 8)
+        self.assertIsNone(steam.app_id_of_exe("C:/other/a.exe"))
+
+    def test_single_file_of_older_steam(self):
+        entries = b''
+        for app_id, name in ((5, "First"), (6, "Second")):
+            data = bytes(60) + self.info(name, "game")
+            entries += struct.pack('<2I', app_id, len(data)) + data
+        names = struct.pack('<I', len(self.KEYS)) + b''.join(k.encode() + b'\0' for k in self.KEYS)
+        self.write('appcache/appinfo.vdf', struct.pack('<IIq', 0x07564429, 1, 20 + len(entries))
+                   + entries + bytes(4) + names)
+        self.assertEqual(steam.find_app(6).name, "Second")
+        self.assertIsNone(steam.find_app(7))
 
 
 class RenameTest(BaseTest):
