@@ -6,10 +6,10 @@ import threading
 from datetime import datetime
 from PyQt5.QtCore import QThread, pyqtSignal
 from src.data.storage import (
-    LOG_FILE, load_apps, apply_time_deltas, find_or_create_game, load_emulators,
-    normalize_path, record_session, rename_app
+    LOG_FILE, load_apps, apply_time_deltas, display_name, find_or_create_game, join_app,
+    load_emulators, normalize_path, record_session, rename_app
 )
-from src.core.emulators import NO_GAME, UNKNOWN, EmulatorWatcher, window_titles
+from src.core.emulators import NO_GAME, UNKNOWN, EmulatorWatcher, Game, window_titles
 from src.core.discord_rpc import DiscordRPCWorker, load_settings
 from src.core.log_recovery import format_session_log
 
@@ -46,7 +46,7 @@ def find_running_app_ids(apps, processes):
     by_name = {}
     for app in apps:
         path = normalize_path(app.get('path'))
-        if path:
+        if path and not app.get('paused'):
             by_path.setdefault(path, set()).add(app['id'])
             by_name.setdefault(os.path.basename(path), set()).add(app['id'])
 
@@ -130,7 +130,7 @@ class TrackerThread(QThread):
     def get_emulator_status(self):
         """Return {emulator_id: (titles, current game name or state)} for open emulators."""
         with self._lock:
-            names = {a['id']: a['name'] for a in self.apps}
+            names = {a['id']: display_name(a) for a in self.apps}
             return {
                 emulator_id: (list(w.titles), names.get(w.app_id, w.current if w.current in (
                     NO_GAME, UNKNOWN) else w.current.name))
@@ -138,10 +138,17 @@ class TrackerThread(QThread):
             }
 
     def rename_game(self, app_id, new_name):
-        """Rename or merge a game, including the session that is running now."""
+        """Rename a game, including the session that is running now."""
+        return self._change_game(rename_app, app_id, new_name)
+
+    def join_game(self, app_id, target):
+        """Make two games one, even while one of them is running. See storage.join_app."""
+        return self._change_game(join_app, app_id, target)
+
+    def _change_game(self, change, app_id, value):
         with self._io_lock:
             self._flush_pending(persist_active_sessions=True)
-            result = rename_app(app_id, new_name)
+            result = change(app_id, value)
             if result is None:
                 return None
             new_id = result['id']
@@ -150,6 +157,8 @@ class TrackerThread(QThread):
                 if session is not None:
                     session.update(app_id=new_id, name=result['name'])
                     self._active_sessions.setdefault(new_id, session)
+                elif new_id in self._active_sessions:
+                    self._active_sessions[new_id]["name"] = result['name']
                 for _, watcher in self._watchers.values():
                     if watcher.app_id == app_id:
                         watcher.app_id = new_id
@@ -213,7 +222,7 @@ class TrackerThread(QThread):
     @staticmethod
     def _log_session(s):
         logging.info(format_session_log(
-            s["name"], s["path"], s["start_dt"], s["end_dt"], s["duration"]
+            s["name"], s["path"], s["start_dt"], s["end_dt"], s["duration"], s["app_id"]
         ))
 
     def _close_session(self, app_id):
@@ -249,6 +258,13 @@ class TrackerThread(QThread):
             self.apps = loaded
             self.emulators = emulators
             valid_ids = {a['id'] for a in loaded}
+            counting = {a['id'] for a in loaded if not a.get('paused')}
+            for _, watcher in self._watchers.values():
+                # The user may have chosen another item to count the running game
+                if watcher.app_id and watcher.app_id not in counting and isinstance(watcher.current, Game):
+                    key = f"{watcher.kind}:{watcher.current.key}"
+                    watcher.app_id = next((a['id'] for a in loaded if a['id'] in counting
+                                           and key in a.get('game_keys', [])), watcher.app_id)
             # Keep cached totals in sync with disk + any pending buffered seconds
             self._display_totals = {
                 a['id']: a['total_time_seconds'] + self._pending_deltas.get(a['id'], 0)
@@ -324,7 +340,7 @@ class TrackerThread(QThread):
                 watcher.app_id = app['id']
                 self.reload_apps()
                 self._reload_if_needed()
-                self.game_detected.emit(app['name'], created)
+                self.game_detected.emit(display_name(app), created)
             running[watcher.app_id] = changed or (now_dt, 0)
             paths[watcher.app_id] = emulator['path']
         used = {id(p) for _, p in found}

@@ -2,14 +2,14 @@ import os
 import re
 import time
 from datetime import datetime
-from src.data.storage import CACHE_DIR, LOG_FILE
+from src.data.storage import CACHE_DIR, LOG_FILE, display_name, find_logged_games
 
 # Up to 1.0.0 the log had one line per second of play. Later versions write
 # checkpoints with the accumulated seconds of the session.
 _TRACKING_PATTERN = re.compile(r'Tracking: (.+?) is active\.')
 _SESSION_PATTERN = re.compile(
     r'Session: start=(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) '
-    r'end=(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) seconds=(\d+) app=(.+)$'
+    r'end=(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) seconds=(\d+)(?: id=(\S+))? app=(.+)$'
 )
 
 
@@ -17,10 +17,10 @@ class ScanCancelled(Exception):
     """Raised when the caller asks to stop reading the log."""
 
 
-def format_session_log(name, path, start_dt, end_dt, seconds):
+def format_session_log(name, path, start_dt, end_dt, seconds, app_id=""):
     return (
         f"Session: start={start_dt:%Y-%m-%d %H:%M:%S} end={end_dt:%Y-%m-%d %H:%M:%S} "
-        f"seconds={int(seconds)} app={name} | {path}"
+        f"seconds={int(seconds)}{f' id={app_id}' if app_id else ''} app={name} | {path}"
     )
 
 
@@ -35,19 +35,19 @@ def _parse_session_line(line):
     match = _SESSION_PATTERN.search(line.rstrip())
     if not match:
         return None
-    start, end, seconds, payload = match.groups()
+    start, end, seconds, app_id, payload = match.groups()
     name, path = _parse_tracking_payload(payload)
     if not name:
         return None
     return {
-        "app_id": "", "name": name, "path": path,
+        "app_id": app_id or "", "name": name, "path": path,
         "start": start, "end": end, "duration_seconds": int(seconds),
     }
 
 
 def _keep_longest(checkpoints, session):
     """Later checkpoints of one session replace the earlier ones."""
-    key = (session["name"], session["start"])
+    key = (session["app_id"] or session["name"], session["start"])
     known = checkpoints.get(key)
     if known is None or session["duration_seconds"] > known["duration_seconds"]:
         checkpoints[key] = session
@@ -143,8 +143,34 @@ def scan_log_file(log_path=LOG_FILE, should_stop=None):
                 first_seen[name] = ts
             last_seen[name] = ts
 
+    # The same game may be in the log with an id, without one, or with an older name
+    owners = {}
+
+    def owner(app_id, name):
+        if (app_id, name) not in owners:
+            games = find_logged_games(app_id, name)
+            owners[app_id, name] = games[0] if games else None
+        return owners[app_id, name]
+
+    resolved = {}
     for s in checkpoints.values():
-        name = s["name"]
+        game = owner(s["app_id"], s["name"])
+        _keep_longest(resolved, {**s, "app_id": game["id"] if game else s["app_id"]})
+
+    for values, merge in ((counts, lambda a, b: a + b), (first_seen, min), (last_seen, max),
+                          (paths, lambda a, b: b)):
+        for name in list(values):
+            game = owner("", name)
+            key = game["id"] if game else name
+            if key != name:
+                value = values.pop(name)
+                values[key] = merge(values[key], value) if key in values else value
+    titles = {g["id"]: g for g in owners.values() if g}
+
+    for s in resolved.values():
+        name = s["app_id"] or s["name"]
+        if s["app_id"] and s["app_id"] not in titles:
+            titles[s["app_id"]] = {"id": s["app_id"], "name": s["name"]}
         counts[name] = counts.get(name, 0) + s["duration_seconds"]
         if s["path"]:
             paths[name] = s["path"]
@@ -154,13 +180,16 @@ def scan_log_file(log_path=LOG_FILE, should_stop=None):
     icon_index = _build_icon_index()
     apps = []
     for name in sorted(counts.keys(), key=lambda n: counts[n], reverse=True):
+        game = titles.get(name)
         apps.append({
-            "name": name,
+            "app_id": game["id"] if game else "",
+            "name": game["name"] if game else name,
+            "title": display_name(game) if game else name,
             "total_time_seconds": counts[name],
             "first_seen": first_seen.get(name, ""),
             "last_seen": last_seen.get(name, ""),
             "suggested_path": paths.get(name, ""),
-            "suggested_icon": find_cached_icon(name, icon_index),
+            "suggested_icon": find_cached_icon(game["name"] if game else name, icon_index),
         })
 
     return {

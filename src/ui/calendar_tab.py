@@ -7,7 +7,7 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtCore import Qt, QThread, pyqtSignal, QRectF
 from PyQt5.QtGui import QPainter, QColor, QPen, QFont
 from src.data.storage import (
-    LOG_FILE, load_sessions, merge_active_sessions, split_session_by_day,
+    LOG_FILE, game_titles, load_sessions, merge_active_sessions, split_session_by_day,
     upsert_sessions_bulk
 )
 from src.core.log_recovery import ScanCancelled, extract_sessions_from_log
@@ -131,7 +131,7 @@ class DayTimelineWidget(QWidget):
             end_frac = max(start_frac, min(1.0, sl["end_sec"] / 86400.0))
             x1 = bar.left() + start_frac * bar.width()
             w = max(2.0, (end_frac - start_frac) * bar.width())
-            color = QColor(self.color_map.get(sl["name"], "#3b82f6"))
+            color = QColor(self.color_map.get(sl["game"], "#3b82f6"))
             painter.setBrush(color)
             painter.drawRoundedRect(QRectF(x1, bar.top() + 2, w, bar.height() - 4), 2, 2)
 
@@ -171,7 +171,7 @@ class CalendarTab(QWidget):
         self.selected_date_str = today.strftime('%Y-%m-%d')
         self.day_slices = {}   # 'YYYY-MM-DD' -> list of slices
         self.day_totals = {}   # 'YYYY-MM-DD' -> total seconds
-        self.color_map = {}    # game_name -> hex color
+        self.color_map = {}    # game -> hex color
         self.import_thread = None
         self.day_buttons = {}  # 'YYYY-MM-DD' -> QPushButton
 
@@ -335,18 +335,21 @@ class CalendarTab(QWidget):
 
         self.day_slices = {}
         self.day_totals = {}
-        game_names = set()
+        titles = game_titles()
+        games = {}  # id, or name of a game that is only in the history -> title
 
         for s in sessions:
+            game = s["app_id"] if s.get("app_id") in titles else s["name"]
+            games[game] = titles.get(game, s["name"])
             for sl in split_session_by_day(s):
+                sl["game"], sl["name"] = game, games[game]
                 d = sl["date"]
                 self.day_slices.setdefault(d, []).append(sl)
                 self.day_totals[d] = self.day_totals.get(d, 0) + sl["duration_seconds"]
-                game_names.add(sl["name"])
 
         self.color_map = {
-            name: GAME_PALETTE[idx % len(GAME_PALETTE)]
-            for idx, name in enumerate(sorted(game_names))
+            game: GAME_PALETTE[idx % len(GAME_PALETTE)]
+            for idx, game in enumerate(sorted(games, key=lambda g: (games[g], g)))
         }
 
         for d in self.day_slices:
@@ -425,9 +428,10 @@ class CalendarTab(QWidget):
             return f"{dt_fmt}\nNada jogado"
         per_game = {}
         for sl in self.day_slices.get(d_str, []):
-            per_game[sl["name"]] = per_game.get(sl["name"], 0) + sl["duration_seconds"]
+            name, secs = per_game.get(sl["game"], (sl["name"], 0))
+            per_game[sl["game"]] = (name, secs + sl["duration_seconds"])
         lines = [f"{dt_fmt} — Total: {_format_duration_short(total_secs)}"]
-        for name, secs in sorted(per_game.items(), key=lambda x: x[1], reverse=True):
+        for name, secs in sorted(per_game.values(), key=lambda x: x[1], reverse=True):
             lines.append(f"• {name}: {_format_duration_short(secs)}")
         return "\n".join(lines)
 
@@ -473,15 +477,16 @@ class CalendarTab(QWidget):
         # Group by game while keeping each session interval
         grouped = {}
         for sl in slices:
-            grouped.setdefault(sl["name"], []).append(sl)
+            grouped.setdefault(sl["game"], []).append(sl)
 
-        for name, game_slices in sorted(
+        for game, game_slices in sorted(
             grouped.items(),
             key=lambda kv: sum(s["duration_seconds"] for s in kv[1]),
             reverse=True,
         ):
             game_total = sum(s["duration_seconds"] for s in game_slices)
-            color_hex = self.color_map.get(name, "#3b82f6")
+            name = game_slices[0]["name"]
+            color_hex = self.color_map.get(game, "#3b82f6")
 
             row_widget = QWidget()
             row_layout = QVBoxLayout(row_widget)
@@ -496,6 +501,7 @@ class CalendarTab(QWidget):
             header.addSpacing(4)
 
             title = QLabel(f"{name} — {_format_duration_short(game_total)}")
+            title.setTextFormat(Qt.PlainText)
             title.setStyleSheet("color: #ffffff; font-size: 12px; font-weight: bold;")
             header.addWidget(title)
             header.addStretch()

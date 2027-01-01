@@ -16,6 +16,8 @@ import win32con
 import win32gui
 import win32process
 
+from src.data.names import normalize_title as _normalize, without_disc
+
 Game = namedtuple('Game', 'key name')
 
 NO_GAME = 'no game'      # the emulator is open, but no game is running
@@ -71,17 +73,13 @@ def is_known_emulator(exe_path):
     return any(emulator_kind(exe_path) == (kind, name) for _, kind, name in _KINDS)
 
 
-def _normalize(text):
-    return re.sub(r'\s+', ' ', text).strip().lower()
-
-
 def _by_title(name):
-    name = re.sub(r'\s+', ' ', name).strip()
+    name = without_disc(re.sub(r'\s+', ' ', name).strip())
     return Game('title:' + _normalize(name), name) if name else UNKNOWN
 
 
 def _by_id(game_id, name):
-    return Game('id:' + game_id.upper(), name.strip() or game_id)
+    return Game('id:' + game_id.upper(), without_disc(name.strip()) or game_id)
 
 
 def _clean_file_name(stem):

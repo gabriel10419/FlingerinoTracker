@@ -17,7 +17,7 @@ from PyQt5.QtGui import QIcon
 from PyQt5.QtNetwork import QLocalServer, QLocalSocket
 from src.core.tracker import setup_logging
 from src.data.migration import migrate_old_data
-from src.data.storage import BASE_PATH, get_app_path, get_resource_path
+from src.data.storage import BASE_PATH, get_app_path, get_resource_path, unify_discs
 from src.ui.main_window import MainWindow
 from src.utils.startup import update_startup_entry
 
@@ -123,6 +123,11 @@ def main():
         logging.info("Windows startup now launches %s", sys.executable)
     if imported:
         logging.info("Data imported from %s to %s", get_app_path(), BASE_PATH)
+
+    try:
+        unify_discs()
+    except Exception:
+        logging.exception("Could not join the discs of the same game")
 
     # Keep running in the system tray when the main window is hidden/closed
     app.setQuitOnLastWindowClosed(False)

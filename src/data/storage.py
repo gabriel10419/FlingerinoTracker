@@ -8,6 +8,8 @@ import time
 import uuid
 import sys
 from datetime import datetime, timedelta
+from src.data.names import normalize_title, without_disc
+
 
 def get_app_path():
     """Folder that holds the program itself (exe folder, or the project root)."""
@@ -206,6 +208,9 @@ def _sanitize_apps(items):
         keys = app.get('game_keys', [])
         if not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):
             app['game_keys'] = []
+        for field in ('former_ids', 'former_names'):
+            if not isinstance(app.get(field, []), list):
+                app[field] = []
         total = app.get('total_time_seconds')
         if isinstance(total, bool) or not isinstance(total, (int, float)):
             app['total_time_seconds'] = 0
@@ -228,11 +233,12 @@ def save_apps(apps):
 
 
 def find_app_by_path(path):
-    """Return the tracked app that uses this executable, or None."""
+    """Return the tracked app that uses this executable, or None. Prefers the one being counted."""
     target = normalize_path(path)
     if not target:
         return None
-    return next((a for a in load_apps() if normalize_path(a['path']) == target), None)
+    found = [a for a in load_apps() if normalize_path(a['path']) == target]
+    return next((a for a in found if not a.get('paused')), found[0] if found else None)
 
 
 def unused_path(apps, path):
@@ -243,49 +249,138 @@ def unused_path(apps, path):
 
 
 def _load_removed():
+    """Games taken off the list, oldest first."""
     try:
-        return _read_json_list(REMOVED_FILE, 'removed')
+        items = _read_json_list(REMOVED_FILE, 'removed')
     except (OSError, ValueError):
         return []
+    return _sanitize_apps(items)[0]
+
+
+def _save_removed(removed):
+    _atomic_write_json(REMOVED_FILE, {"removed": removed})
+
+
+def _forget_removed(app_id):
+    removed = _load_removed()
+    kept = [a for a in removed if a['id'] != app_id]
+    if len(kept) != len(removed):
+        _save_removed(kept)
 
 
 def _name_key(name):
     return str(name or "").strip().lower()
 
 
-def _forget_removed(name):
-    removed = _load_removed()
-    kept = [a for a in removed if isinstance(a, dict) and _name_key(a.get('name')) != _name_key(name)]
-    if len(kept) != len(removed):
-        _atomic_write_json(REMOVED_FILE, {"removed": kept})
+def display_name(app):
+    """Name plus the label that tells apart games with the same name."""
+    label = str(app.get('label') or "").strip()
+    return f"{app['name']} · {label}" if label else app['name']
 
 
-def _previous_history(name):
+def _new_app(name, path, icon_path):
+    return {"id": str(uuid.uuid4()), "name": name, "path": path, "icon_path": icon_path,
+            "total_time_seconds": 0, "last_played": None}
+
+
+# ---- Items that share an exe or an emulator game: only one of them counts the time ----
+
+def _share_source(a, b):
+    def exe(app):
+        return normalize_path(app['path'] or ("" if app.get('game_keys') else app.get('former_path')))
+
+    return bool((exe(a) and exe(a) == exe(b)) or set(a.get('game_keys', [])) & set(b.get('game_keys', [])))
+
+
+def _make_active(apps, app):
+    app.pop('paused', None)
+    for other in apps:
+        if other is not app and _share_source(app, other):
+            other['paused'] = True
+
+
+def _ensure_active(apps):
+    """When the item being counted is gone, another one with the same source takes its place."""
+    for app in apps:
+        if app.get('paused'):
+            group = [app] + [a for a in apps if a is not app and _share_source(app, a)]
+            if all(a.get('paused') for a in group):
+                max(group, key=lambda a: a.get('last_played') or "").pop('paused')
+
+
+def set_active(app_id):
+    """Count the time in this item from now on."""
+    with _storage_lock:
+        apps = load_apps()
+        app = next((a for a in apps if a['id'] == app_id), None)
+        if app is not None:
+            _make_active(apps, app)
+            save_apps(apps)
+
+
+def set_label(app_id, label):
+    with _storage_lock:
+        apps = load_apps()
+        for app in apps:
+            if app['id'] == app_id:
+                app['label'] = label.strip()
+                save_apps(apps)
+
+
+def start_separate(app_id, label):
+    """Create another item for the same game, which counts the time from now on."""
+    with _storage_lock:
+        load_sessions()  # older sessions must already belong to the existing item
+        apps = load_apps()
+        source = next((a for a in apps if a['id'] == app_id), None)
+        if source is None:
+            return None
+        app = _new_app(source['name'], source['path'], source['icon_path'])
+        for field in ('emulator', 'emulator_kind', 'former_path'):
+            if source.get(field):
+                app[field] = source[field]
+        app.update(game_keys=list(source.get('game_keys', [])), label=label.strip())
+        apps.insert(apps.index(source) + 1, app)
+        _make_active(apps, app)
+        save_apps(apps)
+        return app
+
+
+# ---- Games that leave the list and come back ----
+
+def _orphan_sessions(name):
+    """Sessions of a game that only exists in the history."""
+    known = {a['id'] for a in load_apps() + _load_removed()}
+    return [s for s in load_sessions()
+            if s.get('app_id') not in known and _name_key(s['name']) == _name_key(name)]
+
+
+def _seconds(sessions):
+    return sum(s.get('duration_seconds') or 0 for s in sessions)
+
+
+def _returning_app(name, path, icon_path, old=None):
     """
-    Return the counters of a game that is not listed anymore. If the user chose to
-    start from zero, the old hours stay aside in archived_seconds.
+    Return the entry for a game that is not listed: a new one, or the removed one with
+    its counters. If the user chose to start from zero, the old hours stay aside in
+    archived_seconds.
     """
-    key = _name_key(name)
-    removed = next((a for a in _load_removed()
-                    if isinstance(a, dict) and _name_key(a.get('name')) == key), {})
-    sessions = [s for s in load_sessions() if _name_key(s['name']) == key]
-    total = removed.get('total_time_seconds') or 0
-    archived = removed.get('archived_seconds') or 0
-    if not archived:
+    if old is None:
+        old = next((a for a in reversed(_load_removed()) if _name_key(a['name']) == _name_key(name)), None)
+    app = _new_app(name, path, icon_path)
+    if old is None:
+        sessions = _orphan_sessions(name)
+    else:
+        sessions = [s for s in load_sessions() if s.get('app_id') == old['id']]
+        for field in ('id', 'total_time_seconds', 'last_played', 'archived_seconds', 'label',
+                      'former_ids', 'former_names'):
+            if old.get(field):
+                app[field] = old[field]
+    if not app.get('archived_seconds'):
         # The sessions may lack time recovered from old logs, so the larger one wins
-        total = max(total, sum(s.get('duration_seconds') or 0 for s in sessions))
-    dates = [s.get('end') for s in sessions] + [removed.get('last_played')]
-    return {
-        "total_time_seconds": total,
-        "archived_seconds": archived,
-        "last_played": max((d for d in dates if d), default=None),
-    }
-
-
-def _new_app(name, path, icon_path, counters=None):
-    app = {"id": str(uuid.uuid4()), "name": name, "path": path, "icon_path": icon_path,
-           "total_time_seconds": 0, "last_played": None}
-    app.update(counters or {})
+        app['total_time_seconds'] = max(app['total_time_seconds'], _seconds(sessions))
+    dates = [s.get('end') for s in sessions] + [app['last_played']]
+    app['last_played'] = max((d for d in dates if d), default=None)
     return app
 
 
@@ -296,6 +391,7 @@ def add_app(name, path, icon_path):
         if existing is not None:
             return existing
 
+        load_sessions()
         apps = load_apps()
         same_name = [a for a in apps if _name_key(a['name']) == _name_key(name)]
         unlinked = next((a for a in same_name if not a['path'].strip() and not a.get('emulator')), None)
@@ -305,10 +401,11 @@ def add_app(name, path, icon_path):
             save_apps(apps)
             return unlinked
 
-        new_app = _new_app(name, path, icon_path, None if same_name else _previous_history(name))
+        new_app = _new_app(name, path, icon_path) if same_name else _returning_app(name, path, icon_path)
         apps.append(new_app)
         save_apps(apps)
-        _forget_removed(name)
+        _forget_removed(new_app['id'])
+        load_sessions()
         return new_app
 
 
@@ -341,10 +438,11 @@ def remove_app(app_id, restart_from_zero=False):
         if restart_from_zero:
             for app in gone:
                 _start_from_zero(app)
-        names = {_name_key(a['name']) for a in gone}
-        kept = [a for a in _load_removed()
-                if isinstance(a, dict) and str(a.get('name', '')).strip().lower() not in names]
-        _atomic_write_json(REMOVED_FILE, {"removed": kept + gone})
+        for app in gone:
+            app.pop('paused', None)
+        load_sessions()
+        _save_removed([a for a in _load_removed() if a['id'] != app_id] + gone)
+        _ensure_active(new_apps)
         save_apps(new_apps)
         return True
 
@@ -400,11 +498,35 @@ def remove_emulator(emulator_id):
 def history_names():
     """Names that appear in the sessions or were removed from the list."""
     names = {}
-    for name in [s['name'] for s in load_sessions()] + [a.get('name') for a in _load_removed()
-                                                        if isinstance(a, dict)]:
-        if name:
-            names.setdefault(_name_key(name), name)
+    for name in [s['name'] for s in load_sessions()] + [a['name'] for a in _load_removed()]:
+        names.setdefault(_name_key(name), name)
     return sorted(names.values(), key=str.lower)
+
+
+def other_games(app_id):
+    """
+    Every other game, listed, removed or only in the history, as dicts with target (for
+    join_app), name, title and seconds.
+    """
+    with _storage_lock:
+        listed, removed = load_apps(), _load_removed()
+        found = [{"target": a['id'], "name": a['name'], "title": display_name(a),
+                  "seconds": a['total_time_seconds'] + (a.get('archived_seconds') or 0)}
+                 for a in listed + removed if a['id'] != app_id]
+        known = {a['id'] for a in listed + removed}
+        history = {}
+        for s in load_sessions():
+            if s.get('app_id') not in known:
+                entry = history.setdefault(_name_key(s['name']), {
+                    "target": s['name'], "name": s['name'], "title": s['name'], "seconds": 0})
+                entry["seconds"] += s.get('duration_seconds') or 0
+        return sorted(found + list(history.values()), key=lambda g: g["title"].lower())
+
+
+def game_titles():
+    """Return {app_id: title} of the listed and the removed games."""
+    with _storage_lock:
+        return {a['id']: display_name(a) for a in _load_removed() + load_apps()}
 
 
 def _similar_name(name, apps):
@@ -434,38 +556,52 @@ def find_or_create_game(emulator, key, name):
         full_key = f"{emulator['kind']}:{key}" if key else None
         keys = [full_key] if full_key else []
         link = {"emulator": emulator['name'], "emulator_kind": emulator['kind']}
+        load_sessions()
         if full_key:
-            known = next((a for a in apps if full_key in a.get('game_keys', [])), None)
-            if known is not None:
-                return known, False
+            known = [a for a in apps if full_key in a.get('game_keys', [])]
+            if known:
+                return next((a for a in known if not a.get('paused')), known[0]), False
             # It may have been renamed by the user before being removed
-            removed = next((a for a in _load_removed()
-                            if isinstance(a, dict) and full_key in (a.get('game_keys') or [])), None)
+            removed = next((a for a in reversed(_load_removed())
+                            if full_key in a.get('game_keys', [])), None)
             if removed is not None:
-                name, keys = removed['name'], removed['game_keys']
+                app = _returning_app(removed['name'], "", emulator.get('icon_path') or "", removed)
+                app.update(link, game_keys=removed['game_keys'])
+                return _add_game(apps, app), True
 
         def same_name():
-            return next((a for a in apps if _name_key(a['name']) == _name_key(name)), None)
+            found = [a for a in apps if _name_key(a['name']) == _name_key(name)]
+            return next((a for a in found if not a.get('paused')), found[0] if found else None)
 
         listed = same_name()
         if listed is not None and (listed['path'].strip() or not full_key
                                    or listed.get('emulator_kind', emulator['kind']) != emulator['kind']):
             name = f"{name} ({emulator['name']})"  # another game, or the PC version
             listed = same_name()
+        if listed is None and full_key:
+            # Another disc or version of a game that the user has renamed
+            listed = next((a for a in apps if a.get('emulator_kind') == emulator['kind'] and not a.get('paused')
+                           and _name_key(name) in map(_name_key, a.get('former_names', []))), None)
         if listed is not None and full_key:
-            listed.setdefault('game_keys', []).append(full_key)
+            for app in [listed] + [a for a in apps if a is not listed and _share_source(a, listed)]:
+                app.setdefault('game_keys', []).append(full_key)
             listed.update(link)
             save_apps(apps)
             return listed, False
 
-        app = _new_app(name, "", emulator.get('icon_path') or "", _previous_history(name))
+        app = _returning_app(name, "", emulator.get('icon_path') or "")
         app.update(link, game_keys=keys)
         if full_key and not app['last_played']:
             app['maybe_same_as'] = _similar_name(name, apps)
-        apps.append(app)
-        save_apps(apps)
-        _forget_removed(name)
-        return app, True
+        return _add_game(apps, app), True
+
+
+def _add_game(apps, app):
+    apps.append(app)
+    save_apps(apps)
+    _forget_removed(app['id'])
+    load_sessions()
+    return app
 
 
 def dismiss_suggestion(app_id):
@@ -476,57 +612,155 @@ def dismiss_suggestion(app_id):
                 save_apps(apps)
 
 
+def _remember_names(app, *names):
+    """Older logs only have names, so keep the ones this game had."""
+    known = app.get('former_names', [])
+    keys = {_name_key(n) for n in known + [app['name']]}
+    for name in names:
+        if _name_key(name) not in keys:
+            keys.add(_name_key(name))
+            known = known + [name]
+    if known:
+        app['former_names'] = known
+
+
+def _adopt_orphans(name):
+    """Give an id to a game that only exists in the history. Returns its entry or None."""
+    sessions = _orphan_sessions(name)
+    if not sessions:
+        return None
+    game = _new_app(sessions[0]['name'], "", "")
+    game['total_time_seconds'] = _seconds(sessions)
+    game['last_played'] = max((s.get('end') or "" for s in sessions)) or None
+    _save_removed(_load_removed() + [game])
+    load_sessions()
+    return game
+
+
+def _save_with_sessions(apps, app, ids):
+    """Save the apps and hand the sessions of these ids over to app."""
+    sessions = load_sessions()
+    before = [dict(s) for s in sessions]
+    for s in sessions:
+        if s.get('app_id') in ids:
+            s['name'], s['app_id'] = app['name'], app['id']
+    if sessions != before:
+        save_sessions(sessions)
+    try:
+        save_apps(apps)
+    except OSError:
+        save_sessions(before)
+        raise
+
+
 def rename_app(app_id, new_name):
-    """
-    Rename a game together with its sessions. If the new name already exists, in the
-    list or only in the history, both become one game and their hours are added.
-    Returns the resulting app, or None if app_id does not exist.
-    """
+    """Rename a game together with its sessions. Another game may have the same name."""
     with _storage_lock:
         new_name = new_name.strip()
+        load_sessions()
         apps = load_apps()
         app = next((a for a in apps if a['id'] == app_id), None)
         if app is None or not new_name:
             return None
-        old_key = _name_key(app['name'])
-        result = app
-        if _name_key(new_name) != old_key:
-            result = next((a for a in apps if _name_key(a['name']) == _name_key(new_name)), None)
-            if result is None:
-                other = _previous_history(new_name)
-                result = app
-            else:
-                other = app
-                apps.remove(app)
-                new_name = result['name']
-                keys = result.get('game_keys', [])
-                result['game_keys'] = keys + [k for k in app.get('game_keys', []) if k not in keys]
-                for field in ('emulator', 'emulator_kind'):
-                    if app.get(field):
-                        result.setdefault(field, app[field])
-                result['icon_path'] = result['icon_path'] or app['icon_path']
-            result['total_time_seconds'] += other['total_time_seconds']
-            archived = (result.get('archived_seconds') or 0) + (other.get('archived_seconds') or 0)
-            if archived:
-                result['archived_seconds'] = archived
-            result['last_played'] = max(result.get('last_played') or "", other.get('last_played') or "") or None
-        result['name'] = new_name
-        result.pop('maybe_same_as', None)
+        _adopt_orphans(new_name)  # otherwise their sessions would go to this game
+        old_name, app['name'] = app['name'], new_name
+        _remember_names(app, old_name)
+        app.pop('maybe_same_as', None)
+        _save_with_sessions(apps, app, {app_id})
+        return app
 
-        sessions = load_sessions()
-        before = [dict(s) for s in sessions]
-        for s in sessions:
-            if _name_key(s['name']) == old_key:
-                s['name'], s['app_id'] = new_name, result['id']
-        if sessions != before:
-            save_sessions(sessions)
-        try:
-            save_apps(apps)
-        except OSError:
-            save_sessions(before)
-            raise
-        _forget_removed(new_name)
+
+def join_app(app_id, target):
+    """
+    Make this and another game a single one, with the name of the other and the hours of
+    both. target is an id, or the name of a game. Returns the resulting app or None.
+    """
+    with _storage_lock:
+        load_sessions()
+        apps = load_apps()
+        app = next((a for a in apps if a['id'] == app_id), None)
+        if app is None:
+            return None
+        listed = [a for a in apps if a is not app]
+        removed = [a for a in reversed(_load_removed())]
+
+        def find(items):
+            return (next((a for a in items if a['id'] == target), None)
+                    or next((a for a in items if _name_key(a['name']) == _name_key(target)), None))
+
+        result = find(listed)
+        if result is not None:
+            other = app
+            apps.remove(app)
+            result['path'] = result['path'] or app['path']
+        else:
+            result, other = app, find(removed) or _adopt_orphans(target)
+            if other is None:
+                return None
+            old_name, result['name'] = result['name'], other['name']
+            _remember_names(result, old_name)
+            if other.get('label'):
+                result['label'] = other['label']
+
+        active = not result.get('paused') or not app.get('paused')
+        for field in ('game_keys', 'former_ids'):
+            values = result.get(field, [])
+            result[field] = values + [v for v in other.get(field, []) if v not in values]
+        result['former_ids'].append(other['id'])
+        _remember_names(result, other['name'], *other.get('former_names', []))
+        for field in ('emulator', 'emulator_kind'):
+            if other.get(field):
+                result.setdefault(field, other[field])
+        result['icon_path'] = result['icon_path'] or other['icon_path']
+        result['total_time_seconds'] += other['total_time_seconds']
+        archived = (result.get('archived_seconds') or 0) + (other.get('archived_seconds') or 0)
+        if archived:
+            result['archived_seconds'] = archived
+        result['last_played'] = max(result.get('last_played') or "", other.get('last_played') or "") or None
+        result.pop('maybe_same_as', None)
+        if active:
+            _make_active(apps, result)
+        _ensure_active(apps)
+        _save_with_sessions(apps, result, {result['id'], other['id']})
+        _forget_removed(other['id'])
         return result
+
+
+def unify_discs():
+    """Up to 1.3.0 each disc of a game became a separate game. Make them one."""
+    def split(key):
+        kind, mark, title = key.partition(':title:')
+        return (kind + mark, title) if mark else ("", key)
+
+    with _storage_lock:
+        apps = load_apps()
+        named_by_title = {}  # id of each game with a disc in its key -> still has the detected name
+        for app in apps:
+            old = app.get('game_keys', [])
+            new = [p + normalize_title(without_disc(t)) if p else t for p, t in map(split, old)]
+            if new != old:
+                app['game_keys'] = list(dict.fromkeys(new))
+                named_by_title[app['id']] = normalize_title(app['name']) in [split(k)[1] for k in old]
+        if not named_by_title:
+            return
+        save_apps(apps)
+        for app in apps:
+            if named_by_title.get(app['id']):
+                rename_app(app['id'], without_disc(app['name']))
+
+        for app_id in reversed(list(named_by_title)):
+            apps = load_apps()
+            app = next((a for a in apps if a['id'] == app_id), None)
+            other = app and next((a for a in apps if a is not app and _share_source(a, app)), None)
+            if not other:
+                continue
+            if named_by_title[app_id]:
+                join_app(app_id, other['id'])
+            elif named_by_title.get(other['id']):
+                join_app(other['id'], app_id)
+            else:  # the user named both, so keep both
+                _make_active(apps, max(app, other, key=lambda a: a.get('last_played') or ""))
+                save_apps(apps)
 
 
 def update_app_path(app_id, path, icon_path=None):
@@ -575,45 +809,87 @@ def apply_time_deltas(deltas, last_played_map=None):
             save_apps(apps)
 
 
-def upsert_recovered_app(name, total_time_seconds, last_played=None, path="", icon_path=""):
-    """Restore an app from log data. Updates existing app if matched by name."""
-    with _storage_lock:
-        apps = load_apps()
-        target_lower = name.strip().lower()
-        for app in apps:
-            if app.get('name', '').strip().lower() == target_lower:
-                if total_time_seconds > app.get('total_time_seconds', 0):
-                    app['total_time_seconds'] = total_time_seconds
-                if last_played and (not app.get('last_played') or last_played > app['last_played']):
-                    app['last_played'] = last_played
-                if not app.get('icon_path') and icon_path:
-                    app['icon_path'] = icon_path
-                if not app.get('path') and path:
-                    app['path'] = unused_path(apps, path)
-                save_apps(apps)
-                return app, False
+def find_logged_games(app_id, name):
+    """
+    Games that an entry of the log may belong to, most likely first. Logs written before
+    1.4.0 have no id, and may have a name that the game does not use anymore.
+    """
+    games = load_apps() + _load_removed()
+    if app_id:
+        found = [a for a in games if a['id'] == app_id] or [
+            a for a in games if app_id in a.get('former_ids', [])]
+        if found:
+            return found[:1]
+    key = _name_key(name)
+    return [a for a in games if key in map(_name_key, [a['name']] + a.get('former_names', []))]
 
-        new_app = {
-            "id": str(uuid.uuid4()),
-            "name": name,
-            "path": unused_path(apps, path),
-            "icon_path": icon_path,
-            "total_time_seconds": total_time_seconds,
-            "last_played": last_played
-        }
-        apps.append(new_app)
+
+def upsert_recovered_app(name, total_time_seconds, last_played=None, path="", icon_path="", app_id=""):
+    """Restore an app from log data. Updates the existing app if there is one."""
+    with _storage_lock:
+        load_sessions()
+        apps = load_apps()
+        found = find_logged_games(app_id, name)
+        app = next((a for a in apps if found and a['id'] == found[0]['id']), None)
+        created = app is None
+        if created:
+            app = _returning_app(name, "", "", found[0] if found else None)
+            apps.append(app)
+        counted = app['total_time_seconds'] + (app.get('archived_seconds') or 0)
+        app['total_time_seconds'] += max(0, total_time_seconds - counted)
+        if last_played and (not app.get('last_played') or last_played > app['last_played']):
+            app['last_played'] = last_played
+        app['icon_path'] = app['icon_path'] or icon_path
+        if not app['path'] and path and not app.get('emulator'):
+            app['path'] = unused_path(apps, path)
         save_apps(apps)
-        return new_app, True
+        _forget_removed(app['id'])
+        load_sessions()
+        return app, created
 
 
 # ---- Sessions CRUD ----
 
+def _link_sessions(sessions):
+    """
+    Each session belongs to the game with its app_id. Older ones may have no id, or one
+    that does not exist anymore; they go to the game with their name. Returns True if
+    something changed.
+    """
+    listed, removed = load_apps(), _load_removed()
+    known = {a['id'] for a in listed + removed}
+    joined, by_name = {}, {}
+    for app in listed + removed[::-1]:
+        by_name.setdefault(_name_key(app['name']), app)
+        for former in app.get('former_ids', []):
+            joined.setdefault(former, app)
+    changed = False
+    for s in sessions:
+        if s.get('app_id') in known:
+            continue
+        app = joined.get(s.get('app_id')) or by_name.get(_name_key(s['name']))
+        if app is not None:
+            s['app_id'], s['name'] = app['id'], app['name']
+            changed = True
+    return changed
+
+
 def load_sessions():
     with _storage_lock:
-        return [
+        sessions = [
             s for s in _load_list_safe(SESSIONS_FILE, 'sessions')
             if isinstance(s, dict) and isinstance(s.get('name'), str)
         ]
+        if _link_sessions(sessions):
+            try:
+                save_sessions(sessions)
+            except OSError:
+                logging.warning("Could not save the links between sessions and games; will retry")
+        return sessions
+
+
+def _session_game(session):
+    return session.get('app_id') or _name_key(session['name'])
 
 
 def merge_active_sessions(saved, active):
@@ -621,8 +897,8 @@ def merge_active_sessions(saved, active):
     Combine saved sessions with the running ones. Running sessions are also
     checkpointed to disk, so the saved copy is dropped to avoid counting twice.
     """
-    live = {(a["name"].lower(), a["start"]) for a in active}
-    return [s for s in saved if (s["name"].lower(), s.get("start")) not in live] + list(active)
+    live = {(_session_game(a), a["start"]) for a in active}
+    return [s for s in saved if (_session_game(s), s.get("start")) not in live] + list(active)
 
 
 def save_sessions(sessions):
@@ -665,7 +941,7 @@ def record_session(app_id, name, path, start_dt, end_dt, duration_seconds=None):
         sessions = load_sessions()
         # Avoid exact duplicates
         for s in sessions:
-            if s.get("name", "").lower() == name.lower() and s.get("start") == start_str:
+            if _session_game(s) == _session_game(session) and s.get("start") == start_str:
                 if int(duration_seconds) > s.get("duration_seconds", 0):
                     s["end"] = end_str
                     s["duration_seconds"] = int(duration_seconds)
@@ -687,20 +963,41 @@ def upsert_sessions_bulk(new_sessions):
         return 0
     with _storage_lock:
         sessions = load_sessions()
-        by_name = {}
+        by_game = {}
+        by_start = {}
         for s in sessions:
-            by_name.setdefault(s["name"].strip().lower(), []).append(s)
+            by_game.setdefault(_session_game(s), []).append(s)
+            by_start.setdefault(s.get("start"), []).append(s)
 
+        def overlaps(game, ns):
+            return [
+                s for s in by_game.get(game, [])
+                if s.get("start") == ns["start"]
+                or (s.get("start", "") < ns["end"] and s.get("end", "") > ns["start"])
+            ]
+
+        candidates = {}
         added = 0
         updated = False
         removed_ids = set()
         for ns in new_sessions:
-            same_game = by_name.setdefault(ns["name"].strip().lower(), [])
-            overlapping = [
-                s for s in same_game
-                if s.get("start") == ns["start"]
-                or (s.get("start", "") < ns["end"] and s.get("end", "") > ns["start"])
-            ]
+            logged = (ns.get("app_id") or "", _name_key(ns["name"]))
+            if logged not in candidates:
+                candidates[logged] = find_logged_games(*logged)
+            ns = dict(ns)
+            games = candidates[logged]
+            if games:
+                # Of several games with this name, the one that was running at that time
+                game = next((g for g in games if overlaps(g['id'], ns)), games[0])
+                ns["app_id"], ns["name"] = game['id'], game['name']
+            elif ns.get("path"):
+                # A game that was renamed before 1.4.0, which did not keep the old name
+                same = [s for s in by_start.get(ns["start"], [])
+                        if normalize_path(s.get("path")) == normalize_path(ns["path"])]
+                if len(same) == 1:
+                    ns["app_id"], ns["name"] = same[0].get("app_id", ""), same[0]["name"]
+            overlapping = overlaps(_session_game(ns), ns)
+            same_game = by_game.setdefault(_session_game(ns), [])
             if not overlapping:
                 entry = {
                     "id": ns.get("id") or str(uuid.uuid4()),
@@ -771,6 +1068,7 @@ def split_session_by_day(session):
         at_midnight = stop == next_midnight
         slices.append({
             "date": cur.strftime('%Y-%m-%d'),
+            "app_id": session.get("app_id") or "",
             "name": session["name"],
             "path": session.get("path", ""),
             "start_sec": cur.hour * 3600 + cur.minute * 60 + cur.second,

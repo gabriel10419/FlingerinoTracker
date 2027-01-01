@@ -7,7 +7,8 @@ Aplicativo desktop em Python/PyQt5 para contabilizar horas de jogos e executáve
 - **Rastreamento em tempo real (1s)** com escrita em disco em buffer (15s) para reduzir desgaste do SSD.
 - **Proteção contra perda de dados** (escrita atômica com `fsync`, `.bak` automático e backups diários rotativos em `data\backups`, restaurados sozinhos se um arquivo corromper).
 - **Adicionar, remover e vincular `.exe`** diretamente pela interface.
-- **Aba Emuladores**: adicione o emulador uma vez e cada jogo aberto nele ganha as próprias horas, lidas do título da janela ou do arquivo do jogo. Jogos não identificados ficam separados e podem ser renomeados ou juntados em **Opções**.
+- **Aba Emuladores**: adicione o emulador uma vez e cada jogo aberto nele ganha as próprias horas, lidas do título da janela ou do arquivo do jogo. Jogos não identificados ficam separados e podem ser renomeados ou juntados em **Opções**. Os discos de um mesmo jogo contam juntos.
+- **Nomes iguais**: cada item tem as próprias horas, mesmo com o mesmo nome. Em **Opções > Nova contagem com o mesmo nome**, o jogo ganha outro item com uma etiqueta (ex.: "2ª vez"), e você escolhe em qual deles as partidas contam.
 - **Segundo plano na bandeja do Windows** (perto do relógio) e opção **Iniciar com o Windows**.
 - **Instância única** (impede duas cópias contando horas em dobro).
 - **Calendário de atividade** com mapa de cores por horas jogadas no dia e linha do tempo de 24h.

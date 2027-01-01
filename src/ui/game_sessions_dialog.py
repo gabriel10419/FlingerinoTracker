@@ -5,7 +5,7 @@ from PyQt5.QtWidgets import (
 )
 from PyQt5.QtGui import QPixmap
 from PyQt5.QtCore import Qt
-from src.data.storage import load_sessions, merge_active_sessions, split_session_by_day
+from src.data.storage import display_name, load_sessions, merge_active_sessions, split_session_by_day
 
 
 def _format_duration(seconds):
@@ -27,7 +27,7 @@ class GameSessionsDialog(QDialog):
         self.selected_date = None
         self.row_dates = []
 
-        app_name = app_data.get('name', 'Jogo')
+        app_name = display_name(app_data)
         self.setWindowTitle(f"Sessões — {app_name}")
         self.resize(560, 480)
         self.setStyleSheet("""
@@ -117,6 +117,7 @@ class GameSessionsDialog(QDialog):
 
         info_v = QVBoxLayout()
         title_lbl = QLabel(app_name)
+        title_lbl.setTextFormat(Qt.PlainText)
         title_lbl.setStyleSheet("font-size: 16px; font-weight: bold;")
         info_v.addWidget(title_lbl)
 
@@ -154,7 +155,6 @@ class GameSessionsDialog(QDialog):
         self._populate()
 
     def _populate(self):
-        target_name = self.app_data.get('name', '').strip().lower()
         target_id = self.app_data.get('id', '')
 
         all_sessions = load_sessions()
@@ -165,9 +165,7 @@ class GameSessionsDialog(QDialog):
 
         slices = []
         for s in all_sessions:
-            match_id = target_id and s.get('app_id') == target_id
-            match_name = s.get('name', '').strip().lower() == target_name
-            if match_id or match_name:
+            if s.get('app_id') == target_id:
                 slices.extend(split_session_by_day(s))
 
         # Newest first

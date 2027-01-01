@@ -2,6 +2,7 @@ import os
 from PyQt5.QtWidgets import QMenu, QWidget, QLabel, QVBoxLayout, QHBoxLayout, QPushButton, QSizePolicy
 from PyQt5.QtGui import QPixmap, QFont, QFontMetrics
 from PyQt5.QtCore import Qt, pyqtSignal
+from src.data.storage import display_name
 
 
 class ElidedLabel(QLabel):
@@ -37,6 +38,9 @@ class AppWidget(QWidget):
     clicked = pyqtSignal(dict)  # app_data
     rename_requested = pyqtSignal(str, str)  # (app_id, app_name)
     join_requested = pyqtSignal(str, str)  # (app_id, app_name)
+    label_requested = pyqtSignal(str)  # app_id
+    separate_requested = pyqtSignal(str)  # app_id
+    activate_requested = pyqtSignal(str)  # app_id
     from_zero_requested = pyqtSignal(str, bool)  # (app_id, count from zero)
     suggestion_answered = pyqtSignal(str, str, bool)  # (app_id, other name, is the same game)
 
@@ -91,9 +95,9 @@ class AppWidget(QWidget):
         info_layout.setAlignment(Qt.AlignVCenter)
 
         # Name (elides cleanly if very long)
-        self.name_label = ElidedLabel(self.app_data['name'])
+        self.name_label = ElidedLabel(display_name(self.app_data))
         self.name_label.setFont(QFont("Arial", 13, QFont.Bold))
-        self.name_label.setToolTip(self.app_data['name'])
+        self.name_label.setToolTip(display_name(self.app_data))
         info_layout.addWidget(self.name_label)
 
         # Time
@@ -119,6 +123,11 @@ class AppWidget(QWidget):
             row.addWidget(self.other_game_btn)
             row.addStretch()
             info_layout.addLayout(row)
+        elif self.app_data.get('paused'):
+            paused_label = QLabel("Pausado: as partidas contam no outro item deste jogo")
+            paused_label.setFont(QFont("Arial", 8))
+            paused_label.setStyleSheet("color: #e5a93c;")
+            info_layout.addWidget(paused_label)
         elif emulator:
             emulator_label = QLabel(emulator)
             emulator_label.setTextFormat(Qt.PlainText)
@@ -177,10 +186,18 @@ class AppWidget(QWidget):
             QMenu::item { padding: 6px 18px; }
             QMenu::item:selected { background-color: #007acc; }
         """)
+        if self.app_data.get('paused'):
+            menu.addAction("Contar as partidas aqui").triggered.connect(
+                lambda: self.activate_requested.emit(self.app_id))
         menu.addAction("Renomear...").triggered.connect(
             lambda: self.rename_requested.emit(self.app_id, self.app_data['name']))
         menu.addAction("Juntar com outro jogo...").triggered.connect(
             lambda: self.join_requested.emit(self.app_id, self.app_data['name']))
+        menu.addAction("Mudar etiqueta...").triggered.connect(
+            lambda: self.label_requested.emit(self.app_id))
+        if (self.app_data.get('path') or '').strip() or self.app_data.get('game_keys'):
+            menu.addAction("Nova contagem com o mesmo nome...").triggered.connect(
+                lambda: self.separate_requested.emit(self.app_id))
         menu.addAction("Começar a contar do zero").triggered.connect(
             lambda: self.from_zero_requested.emit(self.app_id, True))
         if self.app_data.get('archived_seconds'):

@@ -109,7 +109,7 @@ def _valid_session(session):
 def _seconds_by_game(sessions):
     totals = {}
     for s in sessions:
-        key = s['name'].strip().lower()
+        key = storage._session_game(s)
         totals[key] = totals.get(key, 0) + (s.get('duration_seconds') or 0)
     return totals
 
@@ -119,7 +119,9 @@ def _find_same_app(app, local_apps):
     name = app['name'].strip().lower()
     for same in (
         lambda a: a['id'] == app['id'],
+        lambda a: app['id'] in a.get('former_ids', []),
         lambda a: a['name'].strip().lower() == name,
+        lambda a: name in [n.strip().lower() for n in a.get('former_names', [])],
     ):
         found = next((a for a in local_apps if same(a)), None)
         if found is not None:
@@ -135,25 +137,34 @@ def _merge(folder, imported):
     sessions_before = storage.load_sessions()
 
     matches = [(app, _find_same_app(app, apps)) for app in old_apps]
-    renamed = {old['name'].strip().lower(): new for old, new in matches if new is not None}
+    targets = {}
+    for old, new in matches:
+        targets.setdefault(old['name'].strip().lower(), new or old)
     for s in old_sessions:
-        target = renamed.get(s['name'].strip().lower())
+        target = targets.get(s['name'].strip().lower())
         if target is not None:
             s['name'], s['app_id'] = target['name'], target['id']
 
     before = _seconds_by_game(sessions_before)
     old_seconds = _seconds_by_game(old_sessions)
     storage.upsert_sessions_bulk(old_sessions)
+    returned = []
     try:
         after = _seconds_by_game(storage.load_sessions())
         for old, current in matches:
             total = old['total_time_seconds']
             if current is None:
-                old['total_time_seconds'] = max(total, after.get(old['name'].strip().lower(), 0))
+                # It may be back after being removed here; its sessions come along
+                removed = [a['id'] for a in storage._load_removed()
+                           if a['name'].strip().lower() == old['name'].strip().lower()]
+                old['former_ids'] = old.get('former_ids', []) + [i for i in removed if i != old['id']]
+                old['total_time_seconds'] = max(
+                    total, sum(after.get(i, 0) for i in {old['id'], *removed}))
+                returned.extend(removed)
                 old['path'] = storage.unused_path(apps, old['path'])
                 apps.append(old)
                 continue
-            key = current['name'].strip().lower()
+            key = current['id']
             added = max(0, after.get(key, 0) - before.get(key, 0))
             before[key] = after.get(key, 0)  # do not add it again for a duplicate entry
             if old['id'] in imported:       # read before: only what was played since
@@ -168,6 +179,8 @@ def _merge(folder, imported):
             if not current['icon_path']:
                 current['icon_path'] = old['icon_path']
         storage.save_apps(apps)
+        for app_id in returned:
+            storage._forget_removed(app_id)
     except OSError:
         storage.save_sessions(sessions_before)  # the next attempt starts from scratch
         raise

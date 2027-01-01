@@ -162,18 +162,14 @@ class RecoveryDialog(QDialog):
         elapsed = result["elapsed_seconds"]
         self.scanned_apps = result["apps"]
 
-        existing_by_name = {
-            app.get('name', '').strip().lower(): app for app in load_apps()
-        }
+        counted = self._counted_seconds()
 
         self.table.setRowCount(len(self.scanned_apps))
         for row, entry in enumerate(self.scanned_apps):
-            name = entry["name"]
             log_secs = entry["total_time_seconds"]
-            existing = existing_by_name.get(name.strip().lower())
-            cur_secs = existing.get("total_time_seconds", 0) if existing else None
+            cur_secs = counted.get(entry["app_id"])
 
-            should_check = (existing is None) or (log_secs > cur_secs)
+            should_check = cur_secs is None or log_secs > cur_secs
 
             check_item = QTableWidgetItem()
             check_item.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
@@ -181,7 +177,7 @@ class RecoveryDialog(QDialog):
             check_item.setData(Qt.UserRole, row)
             self.table.setItem(row, 0, check_item)
 
-            self.table.setItem(row, 1, QTableWidgetItem(name))
+            self.table.setItem(row, 1, QTableWidgetItem(entry["title"]))
             self.table.setItem(row, 2, QTableWidgetItem(_format_duration(log_secs)))
 
             if cur_secs is None:
@@ -210,14 +206,16 @@ class RecoveryDialog(QDialog):
     def on_scan_failed(self, err):
         self.status_label.setText(f"Erro ao ler o log: {err}")
 
+    @staticmethod
+    def _counted_seconds():
+        """Time of each listed game, with the hours put aside when it was restarted from zero."""
+        return {a['id']: a['total_time_seconds'] + (a.get('archived_seconds') or 0) for a in load_apps()}
+
     def select_missing(self):
-        existing_by_name = {
-            app.get('name', '').strip().lower(): app for app in load_apps()
-        }
+        counted = self._counted_seconds()
         for row, entry in enumerate(self.scanned_apps):
-            existing = existing_by_name.get(entry["name"].strip().lower())
-            cur_secs = existing.get("total_time_seconds", 0) if existing else None
-            should_check = (existing is None) or (entry["total_time_seconds"] > cur_secs)
+            cur_secs = counted.get(entry["app_id"])
+            should_check = cur_secs is None or entry["total_time_seconds"] > cur_secs
             self.table.item(row, 0).setCheckState(Qt.Checked if should_check else Qt.Unchecked)
 
     def toggle_all(self):
@@ -236,6 +234,7 @@ class RecoveryDialog(QDialog):
                 continue
             entry = self.scanned_apps[row]
             upsert_recovered_app(
+                app_id=entry["app_id"],
                 name=entry["name"],
                 total_time_seconds=entry["total_time_seconds"],
                 last_played=entry.get("last_seen") or None,

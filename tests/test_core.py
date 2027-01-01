@@ -359,7 +359,7 @@ class EmulatorTest(BaseTest):
         self.assertEqual(self.totals(), {"Mario Galaxy": 77308, "Super Mario Galaxy": 60})
         new = storage.load_apps()[1]
         self.assertEqual(new["maybe_same_as"], "Mario Galaxy")
-        self.tracker.rename_game(new["id"], "Mario Galaxy")  # while it is running
+        self.tracker.join_game(new["id"], "Mario Galaxy")  # while it is running
         self.play(40, self.title("Super Mario Galaxy", "RMGE01"))
         self.open = False
         self.play(2)
@@ -383,7 +383,7 @@ class EmulatorTest(BaseTest):
         self.assertTrue(all(n.startswith("Jogo desconhecido") for n in totals))
         first, second = storage.load_apps()
         self.tracker.rename_game(first["id"], "Pokemon")
-        self.tracker.rename_game(second["id"], "pokemon")
+        self.tracker.join_game(second["id"], "pokemon")
         self.assertEqual(self.totals(), {"Pokemon": sum(totals.values())})
 
     def test_removed_game_returns_as_the_user_chose(self):
@@ -446,38 +446,192 @@ class CardClickTest(unittest.TestCase):
         self.assertEqual(len(opened), 1)
 
 
+class SameNameTest(EmulatorTest):
+    """Games are told apart by id. Uses the setup of EmulatorTest, not its tests."""
+    test_each_game_has_its_own_time_and_the_menu_has_none = None
+    test_old_entry_of_the_emulator_keeps_its_hours_and_can_be_joined = None
+    test_unidentified_games_are_kept_apart = None
+    test_removed_game_returns_as_the_user_chose = None
+    test_pc_game_with_the_same_name_is_separate = None
+    test_removing_the_emulator_restores_the_old_entry = None
+
+    def seconds(self):
+        """{title: (total, sum of its sessions)}"""
+        self.tracker.flush_now()
+        result = {}
+        for a in storage.load_apps():
+            own = [s["duration_seconds"] for s in storage.load_sessions() if s["app_id"] == a["id"]]
+            result[storage.display_name(a)] = (a["total_time_seconds"], sum(own))
+        return result
+
+    def test_second_count_of_an_emulator_game(self):
+        self.add()
+        mario = self.title("Mario", "RMGE01")
+        self.play(61, mario)
+        self.tracker.flush_now()
+        first = storage.load_apps()[0]["id"]
+        second = storage.start_separate(first, "2ª vez")["id"]  # while it is running
+        self.tracker.reload_apps()
+        self.play(41, mario)
+        counted = self.seconds()
+        self.assertEqual(counted["Mario"], (60, 60))
+        self.assertEqual(counted["Mario · 2ª vez"][0], counted["Mario · 2ª vez"][1])
+        self.assertAlmostEqual(counted["Mario · 2ª vez"][0], 40, delta=1)
+        self.tracker.flush_now()
+        storage.set_active(first)
+        self.tracker.reload_apps()
+        self.play(11, mario)
+        self.assertAlmostEqual(self.seconds()["Mario"][0], 70, delta=1)
+        self.assertEqual(self.seconds()["Mario · 2ª vez"], counted["Mario · 2ª vez"])
+        # Without the active one, the other counts again
+        storage.remove_app(first)
+        self.tracker.reload_apps()
+        self.play(11, mario)
+        apps = storage.load_apps()
+        self.assertEqual([a["id"] for a in apps], [second])
+        self.assertFalse(apps[0].get("paused"))
+        self.assertGreater(self.seconds()["Mario · 2ª vez"][0], counted["Mario · 2ª vez"][0])
+
+    def test_second_count_of_a_pc_game(self):
+        first = storage.add_app("Sonic", self.EXE, "")["id"]
+        self.play(31)
+        self.tracker.flush_now()
+        second = storage.start_separate(first, "B")["id"]
+        self.tracker.reload_apps()
+        self.play(31)
+        self.assertEqual(self.seconds(), {"Sonic": (30, 30), "Sonic · B": (30, 30)})
+        self.tracker.join_game(second, first)
+        self.play(11)
+        total, sessions = self.seconds()["Sonic"]
+        self.assertEqual(total, sessions)
+        self.assertGreaterEqual(total, 69)
+        self.assertFalse(storage.load_apps()[0].get("paused"))
+
+    def test_same_name_never_mixes_history(self):
+        storage.save_sessions([session(NOON, NOON + timedelta(hours=1), 3600, name="Metroid")])
+        app = storage.add_app("Other", "C:/o.exe", "")
+        storage.rename_app(app["id"], "Metroid")
+        self.assertEqual(self.seconds(), {"Metroid": (0, 0)})
+        others = storage.other_games(app["id"])
+        self.assertEqual([(g["name"], g["seconds"]) for g in others], [("Metroid", 3600)])
+        storage.join_app(app["id"], others[0]["target"])
+        self.assertEqual(self.seconds(), {"Metroid": (3600, 3600)})
+        self.assertEqual(storage.other_games(app["id"]), [])
+
+    def test_log_finds_the_right_game(self):
+        def line(name, start, seconds, app_id=""):
+            return "2026-01-10 12:00:00,000 - INFO - " + log_recovery.format_session_log(
+                name, "C:/m.exe", start, start + timedelta(seconds=seconds), seconds, app_id) + "\n"
+        day = timedelta(days=1)
+        first = storage.add_app("Mario", "C:/m.exe", "")["id"]
+        storage.record_session(first, "Mario", "C:/m.exe", NOON, NOON + timedelta(seconds=100), 100)
+        storage.apply_time_deltas({first: 100})
+        second = storage.start_separate(first, "B")["id"]
+        storage.rename_app(first, "Mario 1")
+        old = storage.add_app("Joined", "C:/j.exe", "")["id"]
+        storage.join_app(old, first)
+        log = os.path.join(_home.name, "ids.log")
+        with open(log, "w", encoding="utf-8") as f:
+            f.write(line("Mario", NOON, 100))                  # before ids, with the old name
+            f.write(line("Mario", NOON + day, 50, second))
+            f.write(line("Joined", NOON + 2 * day, 30, old))   # an id that was joined
+        for _ in range(2):
+            storage.upsert_sessions_bulk(log_recovery.extract_sessions_from_log(log)["sessions"])
+            self.assertEqual({k: v[1] for k, v in self.seconds().items()}, {"Mario 1": 130, "Mario · B": 50})
+        found = {a["title"]: a["total_time_seconds"] for a in log_recovery.scan_log_file(log)["apps"]}
+        self.assertEqual(found, {"Mario 1": 130, "Mario · B": 50})
+
+    def test_sessions_without_id_are_linked_once(self):
+        storage.save_sessions([session(NOON, NOON + timedelta(hours=1), 3600, name="mario")])
+        first = storage.add_app("Mario", "C:/m.exe", "")
+        self.assertEqual(first["total_time_seconds"], 3600)
+        storage.start_separate(first["id"], "B")
+        self.assertEqual(self.seconds(), {"Mario": (3600, 3600), "Mario · B": (0, 0)})
+
+    def test_discs_are_one_game(self):
+        for name, expected in (
+                ("FF VII (Disc 1)", "FF VII"), ("アコンカグア (DISC 2)", "アコンカグア"),
+                ("X [Disc 1 of 2 - Empress Disc]", "X"), ("X [ディスク1/2]", "X"), ("X (Disco 3)", "X"),
+                ("X (Disc 1) (Premium)", "X (Premium)"), ("X (Bonus Disc)", "X (Bonus Disc)"),
+                ("Kiosk Demo Disc 2", "Kiosk Demo Disc 2"), ("(Disc 1)", "(Disc 1)")):
+            self.assertEqual(storage.without_disc(name), expected)
+        self.add(kind='duckstation')
+        self.play(31, "FF VII (Disc 1)")
+        self.play(30, "FF VII (Disc 2)")
+        self.assertEqual(self.seconds(), {"FF VII": (60, 60)})
+        self.assertEqual(len(storage.load_sessions()), 1)
+
+    def test_discs_from_older_versions_are_joined(self):
+        def entry(name, disc, seconds):
+            app = storage._new_app(name, "", "")
+            app.update(total_time_seconds=seconds, game_keys=[f"duckstation:title:ff vii (disc {disc})"],
+                       emulator="DuckStation", emulator_kind="duckstation")
+            return app
+        for names, expected in ((("FF VII (Disc 1)", "FF VII (Disc 2)"), {"FF VII": (30, 30)}),
+                                (("My FF", "FF VII (Disc 2)"), {"My FF": (30, 30)}),
+                                (("FF VII (Disc 1)", "My FF"), {"My FF": (30, 30)}),
+                                (("One", "Two"), {"One": (10, 10), "Two": (20, 20)})):
+            apps = [entry(names[0], 1, 10), entry(names[1], 2, 20)]
+            storage.save_apps(apps)
+            storage.save_sessions([])
+            for i, a in enumerate(apps):
+                start = NOON + timedelta(days=i)
+                storage.record_session(a["id"], a["name"], "", start, start + timedelta(hours=1),
+                                       a["total_time_seconds"])
+            storage.unify_discs()
+            storage.unify_discs()
+            self.assertEqual(self.seconds(), expected)
+            self.assertEqual(sum(not a.get("paused") for a in storage.load_apps()), 1)
+
+    def test_data_from_1_3_0_keeps_every_second(self):
+        a, b = storage._new_app("Mario", "C:/a.exe", ""), storage._new_app("Gone", "C:/b.exe", "")
+        storage.save_apps([a])
+        storage._save_removed([b])
+        rows = [dict(session(NOON + timedelta(days=i), NOON + timedelta(days=i, hours=1), 60, name=n), app_id=x)
+                for i, (n, x) in enumerate((("mario", ""), ("Mario", a["id"]), ("Gone", ""), ("Old", "lost")))]
+        storage.save_sessions(rows)
+        self.assertEqual([s["app_id"] for s in storage.load_sessions()], [a["id"], a["id"], b["id"], "lost"])
+        self.assertEqual(storage.add_app("gone", "C:/b.exe", "")["id"], b["id"])
+        self.assertEqual(self.seconds()["gone"], (60, 60))
+
+
 class RenameTest(BaseTest):
     def setUp(self):
         super().setUp()
         from src.ui import main_window
         self.ui = main_window
-        self.window = mock.Mock(_other_names=main_window.MainWindow._other_names)
+        self.window = mock.Mock()
         self.mario = storage.add_app("Mario", "C:/m.exe", "")
-        storage.add_app("Zelda", "C:/z.exe", "")
+        self.zelda = storage.add_app("Zelda", "C:/z.exe", "")
         storage.save_sessions([session(NOON, NOON + timedelta(hours=1), 3600, name="Metroid")])
 
-    def rename(self, *typed):
+    def rename(self, reply, *typed):
         answers = [(text, True) for text in typed] + [("", False)]
+        box = self.ui.QMessageBox
         with mock.patch.object(self.ui.QInputDialog, 'getText', side_effect=answers), \
-                mock.patch.object(self.ui.QMessageBox, 'warning') as warning:
+                mock.patch.object(box, 'question', return_value=getattr(box, reply)) as question:
             self.ui.MainWindow.rename_handler(self.window, self.mario["id"], "Mario")
-        return warning.call_count, [c.args[1] for c in self.window._rename.call_args_list]
+        return question.call_count, [c.args[1] for c in self.window.tracker.rename_game.call_args_list]
 
-    def test_a_name_in_use_is_refused(self):
-        self.assertEqual(self.rename(" zelda ", "METROID"), (2, []))
-        self.assertEqual(self.rename("Zelda", "Super Mario"), (1, ["Super Mario"]))
+    def test_a_name_in_use_needs_confirmation(self):
+        self.assertEqual(self.rename('No', " zelda ", "METROID"), (2, []))
+        self.assertEqual(self.rename('No', "Zelda", "Super Mario"), (1, ["Super Mario"]))
+        self.window.label_handler.assert_not_called()
+        self.assertEqual(self.rename('Yes', "Zelda"), (1, ["Super Mario", "Zelda"]))
+        self.window.label_handler.assert_called_once()
 
     def test_changing_only_the_case_is_allowed(self):
-        self.assertEqual(self.rename("MARIO"), (0, ["MARIO"]))
+        self.assertEqual(self.rename('No', "MARIO"), (0, ["MARIO"]))
 
     def test_joining_needs_confirmation(self):
         box = self.ui.QMessageBox
         for reply, expected in ((box.No, 0), (box.Yes, 1)):
-            with mock.patch.object(self.ui.QInputDialog, 'getItem', return_value=("Zelda", True)) as choose, \
+            with mock.patch.object(self.ui.QInputDialog, 'getItem', return_value=("Zelda  (0h 0m)", True)) as choose, \
                     mock.patch.object(box, 'question', return_value=reply):
                 self.ui.MainWindow.join_handler(self.window, self.mario["id"], "Mario")
-            self.assertEqual(choose.call_args.args[3], ["Metroid", "Zelda"])
-            self.assertEqual(self.window._rename.call_count, expected)
+            self.assertEqual(choose.call_args.args[3], ["Metroid  (1h 0m)", "Zelda  (0h 0m)"])
+            self.assertEqual(self.window._join.call_count, expected)
+        self.assertEqual(self.window._join.call_args.args, (self.mario["id"], self.zelda["id"]))
 
 
 class DiscordTest(BaseTest):

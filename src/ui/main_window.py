@@ -20,7 +20,8 @@ from src.core.discord_rpc import DEFAULT_DISCORD_CLIENT_ID, load_settings, save_
 from src.data.storage import (
     BASE_PATH, CACHE_DIR, get_resource_path, load_apps,
     add_app, find_app_by_path, pop_storage_notices, remove_app, update_app_path,
-    dismiss_suggestion, history_names, load_emulators, normalize_path, set_count_from_zero
+    dismiss_suggestion, display_name, load_emulators, normalize_path, other_games, set_active,
+    set_count_from_zero, set_label, start_separate
 )
 from src.utils.icons import extract_icon, icon_cache_path
 from src.utils.startup import is_startup_enabled, set_startup_enabled
@@ -450,6 +451,9 @@ class MainWindow(QMainWindow):
             widget.clicked.connect(self.open_game_sessions)
             widget.rename_requested.connect(self.rename_handler)
             widget.join_requested.connect(self.join_handler)
+            widget.label_requested.connect(self.label_handler)
+            widget.separate_requested.connect(self.separate_handler)
+            widget.activate_requested.connect(self.activate_handler)
             widget.from_zero_requested.connect(self.count_from_zero_handler)
             widget.suggestion_answered.connect(self.suggestion_handler)
             self.list_layout.addWidget(widget)
@@ -510,13 +514,6 @@ class MainWindow(QMainWindow):
                 "Novo jogo detectado", f"{name} foi adicionado à lista.",
                 QSystemTrayIcon.Information, 5000)
 
-    @staticmethod
-    def _other_names(app_name):
-        """Names used by other games, in the list or only in the history, by lower case name."""
-        names = {n.strip().lower(): n for n in history_names() + [a['name'] for a in load_apps()]}
-        names.pop(app_name.strip().lower(), None)
-        return names
-
     def rename_handler(self, app_id, app_name):
         text = app_name
         while True:
@@ -525,43 +522,98 @@ class MainWindow(QMainWindow):
             new_name = text.strip()
             if not ok or not new_name or new_name == app_name:
                 return
-            existing = self._other_names(app_name).get(new_name.lower())
-            if existing is None:
-                self._rename(app_id, new_name)
-                return
-            QMessageBox.warning(
-                self, "Nome já usado",
-                f"Já existe um jogo chamado \"{existing}\", na lista ou no histórico. "
-                "Nada foi alterado: escolha outro nome.\n\n"
-                "Se for o mesmo jogo, use Opções > Juntar com outro jogo.")
+            existing = None
+            if new_name.lower() != app_name.strip().lower():
+                existing = next((g for g in other_games(app_id)
+                                 if g["name"].strip().lower() == new_name.lower()), None)
+            if existing is not None:
+                reply = QMessageBox.question(
+                    self, "Nome já usado",
+                    f"Já existe um jogo chamado \"{existing['name']}\", na lista ou no histórico.\n\n"
+                    "Usar o mesmo nome assim mesmo? Os dois continuam separados, cada um com as "
+                    "próprias horas. Se for o mesmo jogo, use Opções > Juntar com outro jogo.",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+                if reply != QMessageBox.Yes:
+                    continue
+            self.tracker.rename_game(app_id, new_name)
+            self._refresh_games()
+            if existing is not None:
+                self.label_handler(app_id)
+            return
 
     def join_handler(self, app_id, app_name):
-        names = sorted(self._other_names(app_name).values(), key=str.lower)
-        if not names:
+        games = other_games(app_id)
+        if not games:
             QMessageBox.information(self, "Juntar jogos", "Não há outro jogo para juntar.")
             return
-        other, ok = QInputDialog.getItem(
+        choices = {}
+        for game in games:
+            minutes = int(game["seconds"]) // 60
+            text = f"{game['title']}  ({minutes // 60}h {minutes % 60}m)"
+            unique, number = text, 2
+            while unique in choices:
+                unique, number = f"{text} #{number}", number + 1
+            choices[unique] = game
+        choice, ok = QInputDialog.getItem(
             self, "Juntar com outro jogo",
-            f"\"{app_name}\" é o mesmo jogo que:", names, 0, False)
+            f"\"{app_name}\" é o mesmo jogo que:", list(choices), 0, False)
         if not ok:
             return
         reply = QMessageBox.question(
             self, "Juntar jogos",
-            f"Juntar \"{app_name}\" com \"{other}\"?\n\n"
-            f"As horas e as sessões dos dois serão somadas em \"{other}\". "
+            f"Juntar \"{app_name}\" com \"{choice}\"?\n\n"
+            f"As horas e as sessões dos dois serão somadas em \"{choices[choice]['title']}\". "
             "Não dá para separar depois.",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if reply == QMessageBox.Yes:
-            self._rename(app_id, other)
+            self._join(app_id, choices[choice]["target"])
 
-    def _rename(self, app_id, new_name):
-        self.tracker.rename_game(app_id, new_name)
+    def _join(self, app_id, target):
+        self.tracker.join_game(app_id, target)
+        self._refresh_games()
+
+    def _refresh_games(self):
+        self.tracker.reload_apps()
         self.refresh_list()
         self.calendar_tab.refresh_data()
 
+    def label_handler(self, app_id):
+        app = next((a for a in load_apps() if a['id'] == app_id), None)
+        if app is None:
+            return
+        label, ok = QInputDialog.getText(
+            self, "Etiqueta",
+            f"Texto ao lado de \"{app['name']}\", para diferenciar itens com o mesmo nome:",
+            text=app.get('label') or "")
+        if ok:
+            self.tracker.flush_now()
+            set_label(app_id, label)
+            self._refresh_games()
+
+    def separate_handler(self, app_id):
+        apps = load_apps()
+        app = next((a for a in apps if a['id'] == app_id), None)
+        if app is None:
+            return
+        same_name = sum(a['name'].strip().lower() == app['name'].strip().lower() for a in apps)
+        label, ok = QInputDialog.getText(
+            self, "Nova contagem",
+            f"Cria outro item \"{app['name']}\", começando do zero. As próximas partidas contam nele, "
+            f"e \"{display_name(app)}\" fica pausado com as horas de hoje.\n\nEtiqueta do novo item:",
+            text=f"{same_name + 1}ª vez")
+        if ok:
+            self.tracker.flush_now()
+            start_separate(app_id, label)
+            self._refresh_games()
+
+    def activate_handler(self, app_id):
+        self.tracker.flush_now()
+        set_active(app_id)
+        self._refresh_games()
+
     def suggestion_handler(self, app_id, other_name, same):
         if same:
-            self._rename(app_id, other_name)
+            self._join(app_id, other_name)
         else:
             dismiss_suggestion(app_id)
             self.tracker.reload_apps()
