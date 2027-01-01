@@ -449,6 +449,7 @@ class MainWindow(QMainWindow):
             widget.link_exe_requested.connect(self.link_exe_handler)
             widget.clicked.connect(self.open_game_sessions)
             widget.rename_requested.connect(self.rename_handler)
+            widget.join_requested.connect(self.join_handler)
             widget.from_zero_requested.connect(self.count_from_zero_handler)
             widget.suggestion_answered.connect(self.suggestion_handler)
             self.list_layout.addWidget(widget)
@@ -509,27 +510,49 @@ class MainWindow(QMainWindow):
                 "Novo jogo detectado", f"{name} foi adicionado à lista.",
                 QSystemTrayIcon.Information, 5000)
 
-    def rename_handler(self, app_id, app_name):
-        names = {n.lower(): n for n in history_names() + [a['name'] for a in load_apps()]}
+    @staticmethod
+    def _other_names(app_name):
+        """Names used by other games, in the list or only in the history, by lower case name."""
+        names = {n.strip().lower(): n for n in history_names() + [a['name'] for a in load_apps()]}
         names.pop(app_name.strip().lower(), None)
-        new_name, ok = QInputDialog.getItem(
-            self, "Renomear ou juntar",
-            f"Novo nome para \"{app_name}\".\n"
-            "Para juntar com outro jogo, escolha o nome dele na lista:",
-            [app_name] + sorted(names.values(), key=str.lower), 0, True)
-        new_name = new_name.strip()
-        if not ok or not new_name or new_name == app_name:
-            return
-        existing = names.get(new_name.lower())
-        if existing:
-            reply = QMessageBox.question(
-                self, "Juntar jogos",
-                f"Juntar \"{app_name}\" com \"{existing}\"?\n\n"
-                "As horas e as sessões dos dois serão somadas. Não dá para separar depois.",
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-            if reply != QMessageBox.Yes:
+        return names
+
+    def rename_handler(self, app_id, app_name):
+        text = app_name
+        while True:
+            text, ok = QInputDialog.getText(
+                self, "Renomear", f"Novo nome para \"{app_name}\":", text=text)
+            new_name = text.strip()
+            if not ok or not new_name or new_name == app_name:
                 return
-        self._rename(app_id, existing or new_name)
+            existing = self._other_names(app_name).get(new_name.lower())
+            if existing is None:
+                self._rename(app_id, new_name)
+                return
+            QMessageBox.warning(
+                self, "Nome já usado",
+                f"Já existe um jogo chamado \"{existing}\", na lista ou no histórico. "
+                "Nada foi alterado: escolha outro nome.\n\n"
+                "Se for o mesmo jogo, use Opções > Juntar com outro jogo.")
+
+    def join_handler(self, app_id, app_name):
+        names = sorted(self._other_names(app_name).values(), key=str.lower)
+        if not names:
+            QMessageBox.information(self, "Juntar jogos", "Não há outro jogo para juntar.")
+            return
+        other, ok = QInputDialog.getItem(
+            self, "Juntar com outro jogo",
+            f"\"{app_name}\" é o mesmo jogo que:", names, 0, False)
+        if not ok:
+            return
+        reply = QMessageBox.question(
+            self, "Juntar jogos",
+            f"Juntar \"{app_name}\" com \"{other}\"?\n\n"
+            f"As horas e as sessões dos dois serão somadas em \"{other}\". "
+            "Não dá para separar depois.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if reply == QMessageBox.Yes:
+            self._rename(app_id, other)
 
     def _rename(self, app_id, new_name):
         self.tracker.rename_game(app_id, new_name)

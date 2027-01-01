@@ -1,4 +1,3 @@
-import html
 import os
 from PyQt5.QtWidgets import QMenu, QWidget, QLabel, QVBoxLayout, QHBoxLayout, QPushButton, QSizePolicy
 from PyQt5.QtGui import QPixmap, QFont, QFontMetrics
@@ -37,6 +36,7 @@ class AppWidget(QWidget):
     link_exe_requested = pyqtSignal(str, str)  # (app_id, app_name)
     clicked = pyqtSignal(dict)  # app_data
     rename_requested = pyqtSignal(str, str)  # (app_id, app_name)
+    join_requested = pyqtSignal(str, str)  # (app_id, app_name)
     from_zero_requested = pyqtSignal(str, bool)  # (app_id, count from zero)
     suggestion_answered = pyqtSignal(str, str, bool)  # (app_id, other name, is the same game)
 
@@ -105,16 +105,20 @@ class AppWidget(QWidget):
         emulator = self.app_data.get('emulator')
         similar = self.app_data.get('maybe_same_as')
         if similar:
-            question = QLabel(
-                f'É o mesmo jogo que "{html.escape(similar)}"?&nbsp; '
-                '<a style="color:#4fb3ff" href="yes">Sim, juntar</a> &nbsp; '
-                '<a style="color:#4fb3ff" href="no">Não</a>')
-            question.setTextFormat(Qt.RichText)
+            row = QHBoxLayout()
+            row.setSpacing(6)
+            question = QLabel(f'É o mesmo jogo que "{similar}"?')
+            question.setTextFormat(Qt.PlainText)
             question.setFont(QFont("Arial", 8))
             question.setStyleSheet("color: #e5a93c;")
-            question.linkActivated.connect(
-                lambda answer: self.suggestion_answered.emit(self.app_id, similar, answer == "yes"))
-            info_layout.addWidget(question)
+            row.addWidget(question)
+            # Real buttons: a click on a link would also reach the card and open the sessions
+            self.same_game_btn = self._answer_button("Sim, juntar", similar, True)
+            self.other_game_btn = self._answer_button("Não", similar, False)
+            row.addWidget(self.same_game_btn)
+            row.addWidget(self.other_game_btn)
+            row.addStretch()
+            info_layout.addLayout(row)
         elif emulator:
             emulator_label = QLabel(emulator)
             emulator_label.setTextFormat(Qt.PlainText)
@@ -173,8 +177,10 @@ class AppWidget(QWidget):
             QMenu::item { padding: 6px 18px; }
             QMenu::item:selected { background-color: #007acc; }
         """)
-        menu.addAction("Renomear ou juntar...").triggered.connect(
+        menu.addAction("Renomear...").triggered.connect(
             lambda: self.rename_requested.emit(self.app_id, self.app_data['name']))
+        menu.addAction("Juntar com outro jogo...").triggered.connect(
+            lambda: self.join_requested.emit(self.app_id, self.app_data['name']))
         menu.addAction("Começar a contar do zero").triggered.connect(
             lambda: self.from_zero_requested.emit(self.app_id, True))
         if self.app_data.get('archived_seconds'):
@@ -207,6 +213,17 @@ class AppWidget(QWidget):
         btn_layout.addWidget(remove_btn)
 
         layout.addLayout(btn_layout)
+
+    def _answer_button(self, text, similar, same):
+        button = QPushButton(text)
+        button.setCursor(Qt.PointingHandCursor)
+        button.setStyleSheet("""
+            QPushButton { background-color: #3a3a3a; color: #4fb3ff; border: none;
+                          padding: 3px 10px; border-radius: 4px; font-size: 11px; }
+            QPushButton:hover { background-color: #007acc; color: #ffffff; }
+        """)
+        button.clicked.connect(lambda: self.suggestion_answered.emit(self.app_id, similar, same))
+        return button
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:

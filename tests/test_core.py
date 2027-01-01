@@ -421,6 +421,65 @@ class EmulatorTest(BaseTest):
         self.assertEqual(storage.load_emulators(), [])
 
 
+class CardClickTest(unittest.TestCase):
+    def test_answering_the_suggestion_does_not_open_the_sessions(self):
+        from PyQt5.QtCore import QPoint, Qt
+        from PyQt5.QtTest import QTest
+        from PyQt5.QtWidgets import QApplication
+        from src.ui.app_widget import AppWidget
+        self.qt = QApplication.instance() or QApplication(["tests", "-platform", "offscreen"])
+        card = AppWidget({"id": "1", "name": "Super Mario Galaxy", "path": "", "emulator": "Dolphin",
+                          "maybe_same_as": "Mario & <Galaxy>", "total_time_seconds": 1})
+        card.resize(630, 100)
+        card.show()
+        self.qt.processEvents()
+        opened, answers = [], []
+        card.clicked.connect(opened.append)
+        card.suggestion_answered.connect(lambda *args: answers.append(args))
+        for button in (card.same_game_btn, card.other_game_btn):
+            # Through the window, like a real click
+            QTest.mouseClick(card.windowHandle(), Qt.LeftButton, Qt.NoModifier,
+                             button.mapTo(card, button.rect().center()))
+        self.assertEqual(answers, [("1", "Mario & <Galaxy>", True), ("1", "Mario & <Galaxy>", False)])
+        self.assertEqual(opened, [])
+        QTest.mouseClick(card.windowHandle(), Qt.LeftButton, Qt.NoModifier, QPoint(300, 8))
+        self.assertEqual(len(opened), 1)
+
+
+class RenameTest(BaseTest):
+    def setUp(self):
+        super().setUp()
+        from src.ui import main_window
+        self.ui = main_window
+        self.window = mock.Mock(_other_names=main_window.MainWindow._other_names)
+        self.mario = storage.add_app("Mario", "C:/m.exe", "")
+        storage.add_app("Zelda", "C:/z.exe", "")
+        storage.save_sessions([session(NOON, NOON + timedelta(hours=1), 3600, name="Metroid")])
+
+    def rename(self, *typed):
+        answers = [(text, True) for text in typed] + [("", False)]
+        with mock.patch.object(self.ui.QInputDialog, 'getText', side_effect=answers), \
+                mock.patch.object(self.ui.QMessageBox, 'warning') as warning:
+            self.ui.MainWindow.rename_handler(self.window, self.mario["id"], "Mario")
+        return warning.call_count, [c.args[1] for c in self.window._rename.call_args_list]
+
+    def test_a_name_in_use_is_refused(self):
+        self.assertEqual(self.rename(" zelda ", "METROID"), (2, []))
+        self.assertEqual(self.rename("Zelda", "Super Mario"), (1, ["Super Mario"]))
+
+    def test_changing_only_the_case_is_allowed(self):
+        self.assertEqual(self.rename("MARIO"), (0, ["MARIO"]))
+
+    def test_joining_needs_confirmation(self):
+        box = self.ui.QMessageBox
+        for reply, expected in ((box.No, 0), (box.Yes, 1)):
+            with mock.patch.object(self.ui.QInputDialog, 'getItem', return_value=("Zelda", True)) as choose, \
+                    mock.patch.object(box, 'question', return_value=reply):
+                self.ui.MainWindow.join_handler(self.window, self.mario["id"], "Mario")
+            self.assertEqual(choose.call_args.args[3], ["Metroid", "Zelda"])
+            self.assertEqual(self.window._rename.call_count, expected)
+
+
 class DiscordTest(BaseTest):
     def test_frozen_discord_does_not_block(self):
         release = threading.Event()
